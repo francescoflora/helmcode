@@ -39,6 +39,19 @@ pub async fn open_workspace(app: AppHandle, path: String) -> CommandResult<Strin
 }
 
 #[tauri::command]
+pub fn reveal_in_explorer(app: AppHandle, path: String) -> CommandResult<()> {
+    let canonical = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
+    let opener = tauri_plugin_opener::OpenerExt::opener(&app);
+    if canonical.is_dir() {
+        opener
+            .open_path(canonical.display().to_string(), None::<String>)
+            .map_err(|error| error.to_string())
+    } else {
+        opener.reveal_item_in_dir(canonical).map_err(|error| error.to_string())
+    }
+}
+
+#[tauri::command]
 pub async fn create_workspace(
     app: AppHandle,
     parent: String,
@@ -136,6 +149,32 @@ pub async fn create_entry(state: State<'_, AppState>, expected_workspace: String
     if workspace != std::path::Path::new(&expected_workspace) { return Err("Il progetto è cambiato: riprova".into()); }
     tauri::async_runtime::spawn_blocking(move || {
         fs_util::create_entry(&workspace, &parent, &name, is_dir).map_err(|error| format!("{error:#}"))
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn import_dropped_file(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> CommandResult<()> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Contenuto del file non valido".into());
+    };
+    let bytes = bytes.clone();
+    let header = |name: &str| -> CommandResult<String> {
+        let raw = request.headers().get(name).and_then(|value| value.to_str().ok())
+            .ok_or_else(|| format!("Intestazione mancante: {name}"))?;
+        url::form_urlencoded::parse(format!("v={raw}").as_bytes())
+            .next()
+            .map(|(_, value)| value.into_owned())
+            .ok_or_else(|| format!("Intestazione non valida: {name}"))
+    };
+    let expected_workspace = header("x-helmcode-workspace")?;
+    let parent = header("x-helmcode-parent")?;
+    let name = header("x-helmcode-name")?;
+    let workspace = state.workspace_root();
+    if workspace != std::path::Path::new(&expected_workspace) {
+        return Err("Il progetto è cambiato: riprova".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_util::import_file(&workspace, &parent, &name, &bytes).map(|_| ()).map_err(|error| format!("{error:#}"))
     }).await.map_err(|error| error.to_string())?
 }
 

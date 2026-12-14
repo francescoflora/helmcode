@@ -185,8 +185,8 @@ try {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback: callback => { const id = ++nextId; callbacks.set(id, callback); return id; },
         unregisterCallback: id => callbacks.delete(id),
-        invoke: async (command, args = {}) => {
-          window.__qaCalls.push({ command, args });
+        invoke: async (command, args = {}, options) => {
+          window.__qaCalls.push(options?.headers ? { command, args, headers: options.headers } : { command, args });
           if (command === 'plugin:event|listen') { const id = ++nextId; listeners.set(id, args); return id; }
           if (command === 'plugin:event|unlisten') { listeners.delete(args.eventId); return; }
           if (command === 'plugin:window|is_maximized') return false;
@@ -251,6 +251,18 @@ try {
             createdEntries.push(entry);
             if (!args.isDir) files[path] = '';
             return entry;
+          }
+          if (command === 'import_dropped_file') {
+            const headers = options?.headers ?? {};
+            const workspace = decodeURIComponent(headers['x-helmcode-workspace'] ?? '');
+            const parent = decodeURIComponent(headers['x-helmcode-parent'] ?? '');
+            const name = decodeURIComponent(headers['x-helmcode-name'] ?? '');
+            if (workspace !== 'C:/Projects/helmcode') throw new Error('Il progetto è cambiato: riprova');
+            const path = parent === '.' ? name : parent + '/' + name;
+            if (Object.hasOwn(files, path) || createdEntries.some(entry => entry.path === path)) throw new Error('Esiste già un elemento con questo nome');
+            createdEntries.push({ name, path, isDir: false, size: args.length });
+            files[path] = new TextDecoder().decode(args);
+            return;
           }
           if (command === 'mutate_entries') {
             if (window.__qaMutationDelay) await new Promise(resolve => setTimeout(resolve, window.__qaMutationDelay));
@@ -879,6 +891,14 @@ try {
   await evaluate(`document.querySelector('.tree-row[title="src/nested/hello.ts"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 240 }))`);
   await until(`!!document.querySelector('.explorer-context-menu')`, 'Explorer right click menu');
   await screenshot('explorer-context-menu.png');
+  await evaluate(`Array.from(document.querySelectorAll('.explorer-context-menu button')).find(button => button.textContent.includes('Visualizza in Esplora file')).click()`);
+  await until(`window.__qaCalls.at(-1)?.command === 'reveal_in_explorer' && window.__qaCalls.at(-1)?.args.path === 'C:/Projects/helmcode/src/nested/hello.ts'`, 'Reveal keeps the file path for selection');
+  await evaluate(`document.querySelector('.tree-row[title="src/nested"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 240 }))`);
+  await until(`!!document.querySelector('.explorer-context-menu')`, 'Folder context menu for reveal');
+  await evaluate(`Array.from(document.querySelectorAll('.explorer-context-menu button')).find(button => button.textContent.includes('Visualizza in Esplora file')).click()`);
+  await until(`window.__qaCalls.at(-1)?.command === 'reveal_in_explorer' && window.__qaCalls.at(-1)?.args.path === 'C:/Projects/helmcode/src/nested'`, 'Reveal opens the selected folder path');
+  await evaluate(`document.querySelector('.tree-row[title="src/nested/hello.ts"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 240 }))`);
+  await until(`!!document.querySelector('.explorer-context-menu')`, 'Explorer context menu reopened');
   await evaluate(`Array.from(document.querySelectorAll('.explorer-context-menu button')).find(button => button.textContent.includes('Nuovo file')).click()`);
   await enterDraft('Nome nuovo file', 'sibling.css');
   await until(`!!document.querySelector('.tree-row[title="src/nested/sibling.css"]')`, 'Right click file creates sibling in its parent');
@@ -946,6 +966,15 @@ try {
   })()`);
   await until(`!!document.querySelector('.tree-row[title="drop-target/main/One.java"]') && !document.querySelector('.tree-row[title="chain/java/main"]')`, 'Drag and drop moves compact folders with their descendants');
   await screenshot('explorer-file-operations.png');
+  await evaluate(`(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(['imported from os'], 'imported-drop.txt', { type: 'text/plain' }));
+    const target = document.querySelector('.tree-row[title="src"]');
+    for (const type of ['dragenter', 'dragover', 'drop']) target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data }));
+  })()`);
+  await until(`!!document.querySelector('.tree-row[title="src/imported-drop.txt"]')`, 'External file drop copies into the hovered folder');
+  assert.equal(await evaluate(`new TextDecoder().decode(window.__qaCalls.find(call => call.command === 'import_dropped_file').args)`), 'imported from os', 'External file drop sends file bytes');
+  assert.equal(await evaluate(`window.__qaCalls.find(call => call.command === 'import_dropped_file').headers['x-helmcode-parent']`), 'src', 'External file drop targets hovered folder');
   await evaluate(`document.querySelector('.tree-row[title="drop-target/Moved.java"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 240 }))`);
   await until(`!!document.querySelector('.explorer-context-menu')`, 'Context menu for delete');
   await evaluate(`Array.from(document.querySelectorAll('.explorer-context-menu button')).find(button => button.textContent.includes('Cancella')).click()`);
@@ -1310,7 +1339,7 @@ try {
   result.checks.push('recent and created projects open directly from the Projects screen', 'recent and created projects ask for the window choice inside the editor');
   result.checks.push('Ctrl+Shift+T opens HELM terminals and focuses existing session', 'Explorer toolbar creates folders and files in selection context', 'right click creation and root context', 'duplicate creation error preserves draft');
   result.checks.push('single child folders compact into one row and stop at the first folder with two choices without opening files', 'context menu rename updates project references and open tabs', 'drag and drop moves files and folders with their descendants', 'context menu delete removes entries and closes their tabs');
-  result.checks.push('trusted Explorer drag opens hovered folders and retains unsaved content', 'moves wait for active saves and never recreate the old path');
+  result.checks.push('trusted Explorer drag opens hovered folders and retains unsaved content', 'external file drop copies into the hovered folder', 'moves wait for active saves and never recreate the old path');
   result.checks.push('autosave writes editor changes to disk without an explicit save', 'new branch from current state or from a chosen base, carrying or stashing uncommitted changes');
   result.checks.push('Git graph opens by default from the Git section', 'Git graph hides the editor tab bar', 'Git graph shows every branch with messages, ids, authors, dates and tag references', 'Git graph renders SVG lanes and nodes, loads more commits, hides editor chrome and stays open with Escape');
   result.checks.push('clicking a commit expands its changed files and a file shows the unified commit diff, with back preserving the expansion');

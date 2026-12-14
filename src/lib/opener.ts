@@ -1,4 +1,4 @@
-import { isTauri } from "./tauri";
+import { api, isTauri } from "./tauri";
 
 export async function openExternalUrl(url: string): Promise<void> {
   if (!isTauri()) {
@@ -11,6 +11,5 @@ export async function openExternalUrl(url: string): Promise<void> {
 
 export async function revealInExplorer(absolutePath: string): Promise<void> {
   if (!isTauri()) return;
-  const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
-  await revealItemInDir(absolutePath);
+  await api.revealInExplorer(absolutePath);
 }

@@ -10,6 +10,25 @@ import { revealInExplorer } from "../lib/opener";
 const DRAG_TYPE = "application/x-helmcode-entries";
 const HOVER_EXPAND_DELAY = 600;
 const sortEntries = (entries: DirEntry[]) => entries.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
+
+type DropEntry = DataTransferItem & { webkitGetAsEntry?: () => { isDirectory: boolean } | null };
+
+function readDroppedFiles(dataTransfer: DataTransfer): { files: File[]; hasDirectory: boolean } {
+  const items = Array.from(dataTransfer.items).filter((item) => item.kind === "file");
+  if (!items.length) return { files: Array.from(dataTransfer.files), hasDirectory: false };
+  const files: File[] = [];
+  let hasDirectory = false;
+  for (const item of items) {
+    let entry: { isDirectory: boolean } | null = null;
+    try {
+      entry = typeof (item as DropEntry).webkitGetAsEntry === "function" ? (item as DropEntry).webkitGetAsEntry!() : null;
+    } catch { entry = null; }
+    if (entry?.isDirectory) { hasDirectory = true; continue; }
+    const file = item.getAsFile();
+    if (file) files.push(file);
+  }
+  return { files, hasDirectory };
+}
 type Props = {
   workspace: string; version: number; changes: ReadonlyMap<string, ChangeKind>; activePath: string | null;
   onOpen: (path: string) => void; createRequest: { id: number; kind: "file" | "folder" }; collapseRequest: number; onCreated: () => void;
@@ -219,6 +238,38 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
     } catch (reason: unknown) { if (workspaceRef.current === currentWorkspace) setError(String(reason)); return null; }
     finally { if (workspaceRef.current === currentWorkspace) { busyRef.current = false; setBusy(false); } }
   };
+  const importDropped = async (files: File[], parent: string) => {
+    if (!files.length || busyRef.current) return;
+    const currentWorkspace = workspace;
+    busyRef.current = true; setBusy(true); setError(null); setMenu(null); setDropTarget(null);
+    ++openingRequest.current; ++reloadRequest.current;
+    let imported = false;
+    try {
+      for (const file of files) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (workspaceRef.current !== currentWorkspace) return;
+        await api.importDroppedFile(currentWorkspace, parent, file.name, bytes);
+        imported = true;
+      }
+      if (workspaceRef.current !== currentWorkspace) return;
+      const nextExpanded = parent === "." ? expandedRef.current : new Set([...expandedRef.current, parent]);
+      setExpanded(nextExpanded);
+      await reload(nextExpanded, currentWorkspace);
+      onCreated();
+    } catch (reason: unknown) {
+      if (workspaceRef.current === currentWorkspace) {
+        setError(String(reason));
+        if (imported) {
+          const nextExpanded = parent === "." ? expandedRef.current : new Set([...expandedRef.current, parent]);
+          setExpanded(nextExpanded);
+          await reload(nextExpanded, currentWorkspace).catch(() => undefined);
+          onCreated();
+        }
+      }
+    } finally {
+      if (workspaceRef.current === currentWorkspace) { busyRef.current = false; setBusy(false); }
+    }
+  };
   const beginRename = (entry: DirEntry) => {
     if (busyRef.current) return;
     setMenu(null); setDraft(null); setError(null); setSelected(entry); setSelectedPaths(new Set([entry.path])); setName(entry.name); setRenaming(entry);
@@ -338,19 +389,38 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
     dragHover.current = { path: entry.path, timer };
   };
   const dragOver = (event: DragEvent, entry: DirEntry | null) => {
-    if (busyRef.current || !event.dataTransfer.types.includes(DRAG_TYPE)) return;
+    const internal = event.dataTransfer.types.includes(DRAG_TYPE);
+    const external = !internal && Array.from(event.dataTransfer.types).includes("Files");
+    if (busyRef.current || (!internal && !external)) return;
     event.preventDefault(); event.stopPropagation();
+    const parent = destination(entry);
+    if (external) {
+      event.dataTransfer.dropEffect = "copy"; setDropTarget(parent);
+      expandOnDragHover(entry);
+      return;
+    }
     const entries = dragEntries(event);
     try {
-      const parent = destination(entry);
       if (!entries.length || !dropOperations(entries, parent).length) { event.dataTransfer.dropEffect = "none"; setDropTarget(null); clearDragHover(); return; }
       event.dataTransfer.dropEffect = "move"; setDropTarget(parent);
       expandOnDragHover(entry);
     } catch { event.dataTransfer.dropEffect = "none"; setDropTarget(null); clearDragHover(); }
   };
   const drop = (event: DragEvent, entry: DirEntry | null) => {
-    if (!event.dataTransfer.types.includes(DRAG_TYPE)) return;
+    const internal = event.dataTransfer.types.includes(DRAG_TYPE);
+    const external = !internal && Array.from(event.dataTransfer.types).includes("Files");
+    if (!internal && !external) return;
     event.preventDefault(); event.stopPropagation(); setDropTarget(null);
+    if (external) {
+      const parent = destination(entry);
+      const dropped = readDroppedFiles(event.dataTransfer);
+      endDrag();
+      if (busyRef.current) return;
+      if (dropped.hasDirectory) { setError("Il trascinamento di cartelle non è ancora supportato."); return; }
+      if (!dropped.files.length) { setError("Nessun file valido da importare."); return; }
+      void importDropped(dropped.files, parent);
+      return;
+    }
     const entries = dragEntries(event); endDrag();
     if (!entries.length || busyRef.current) return;
     try { void mutate(dropOperations(entries, destination(entry))); } catch (reason: unknown) { setError(String(reason)); }
