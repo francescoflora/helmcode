@@ -83,11 +83,16 @@ pub fn write_text(workspace: &Path, file_path: &str, content: &str) -> Result<()
     atomic_write(&absolute, content.as_bytes())
 }
 
-pub fn create_entry(workspace: &Path, parent: &str, name: &str, is_dir: bool) -> Result<DirEntry> {
+fn validate_entry_name(name: &str) -> Result<()> {
     if name.trim().is_empty() || name == "." || name == ".." || name.ends_with(['.', ' '])
         || name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
         bail!("Nome non valido");
     }
+    Ok(())
+}
+
+pub fn create_entry(workspace: &Path, parent: &str, name: &str, is_dir: bool) -> Result<DirEntry> {
+    validate_entry_name(name)?;
     let directory = resolve_workspace_path(workspace, parent)?;
     if !directory.is_dir() { bail!("La cartella di destinazione non esiste"); }
     let path = directory.join(name);
@@ -99,6 +104,29 @@ pub fn create_entry(workspace: &Path, parent: &str, name: &str, is_dir: bool) ->
     result.with_context(|| format!("Impossibile creare {name}; verifica che non esista già"))?;
     let parent = normalize_relative(parent);
     Ok(DirEntry { name: name.to_string(), path: if parent == "." { name.to_string() } else { format!("{parent}/{name}") }, is_dir, size: 0 })
+}
+
+pub fn import_file(workspace: &Path, parent: &str, name: &str, bytes: &[u8]) -> Result<DirEntry> {
+    use std::io::Write;
+
+    validate_entry_name(name)?;
+    let directory = resolve_workspace_path(workspace, parent)?;
+    if !directory.is_dir() { bail!("La cartella di destinazione non esiste"); }
+    let path = directory.join(name);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+        .with_context(|| format!("Impossibile importare {name}; verifica che non esista"))?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        std::fs::remove_file(&path).ok();
+        return Err(error).with_context(|| format!("Impossibile scrivere {name}"));
+    }
+    let parent = normalize_relative(parent);
+    Ok(DirEntry {
+        name: name.to_string(),
+        path: if parent == "." { name.to_string() } else { format!("{parent}/{name}") },
+        is_dir: false,
+        size: bytes.len() as u64,
+    })
 }
 
 pub fn list_entries(workspace: &Path, directory: &str) -> Result<Vec<DirEntry>> {
@@ -217,6 +245,26 @@ mod tests {
         }
         assert!(create_entry(&workspace, "../", "escape", true).is_err());
         assert!(create_entry(&workspace, "missing", "file", false).is_err());
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn imports_binary_files_without_overwriting_or_escaping() {
+        let workspace = std::env::temp_dir().join(format!("helmcode-import-{}", Uuid::new_v4()));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        let payload = [0u8, 159, 146, 150, 10, 255];
+        let entry = import_file(&workspace, "src", "data.bin", &payload).unwrap();
+        assert_eq!(entry.path, "src/data.bin");
+        assert_eq!(fs::read(workspace.join("src/data.bin")).unwrap(), payload);
+        fs::write(workspace.join("src/existing.txt"), "keep me").unwrap();
+        assert!(import_file(&workspace, "src", "existing.txt", b"replace").is_err());
+        assert_eq!(fs::read_to_string(workspace.join("src/existing.txt")).unwrap(), "keep me");
+        for name in ["", "..", "../escape", "a/b", "a\\b", "x:y", "bad."] {
+            assert!(import_file(&workspace, "src", name, b"x").is_err());
+        }
+        assert!(import_file(&workspace, "../", "escape.txt", b"x").is_err());
+        assert!(import_file(&workspace, "missing", "file.txt", b"x").is_err());
+        assert!(!workspace.join("escape.txt").exists());
         fs::remove_dir_all(workspace).unwrap();
     }
 

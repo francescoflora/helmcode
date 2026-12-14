@@ -47,12 +47,21 @@ export const api = {
   getWorkspace: () => invoke<string>("get_workspace"),
   pickFolder: () => invoke<string | null>("pick_folder"),
   openWorkspace: (path: string) => invoke<string>("open_workspace", { path }),
+  revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
   createWorkspace: (parent: string, name: string, open = true) =>
     invoke<string>("create_workspace", { parent, name, open }),
   openNewWindow: (workspace: string | null) => invoke<void>("open_new_window", { workspace }),
   startupEmptyRequested: () => invoke<boolean>("startup_empty_requested"),
   listDirectory: (path: string) => invoke<DirEntry[]>("list_directory", { path }),
   createEntry: (expectedWorkspace: string, parent: string, name: string, isDir: boolean) => invoke<DirEntry>("create_entry", { expectedWorkspace, parent, name, isDir }),
+  importDroppedFile: (expectedWorkspace: string, parent: string, name: string, data: Uint8Array) =>
+    invoke<void>("import_dropped_file", data, {
+      headers: {
+        "x-helmcode-workspace": encodeURIComponent(expectedWorkspace),
+        "x-helmcode-parent": encodeURIComponent(parent),
+        "x-helmcode-name": encodeURIComponent(name),
+      },
+    }),
   mutateEntries: (expectedWorkspace: string, operations: FileOperation[], documents: { path: string; text: string; savedText: string }[]) =>
     invoke<WorkspaceMutation>("mutate_entries", { expectedWorkspace, operations, documents }),
   readFile: (path: string) => invoke<string>("read_file_text", { path }),
