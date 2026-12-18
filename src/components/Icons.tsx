@@ -86,7 +86,8 @@ export function RefreshIcon({ className }: IconProps) {
 export function CollapseAllIcon({ className }: IconProps) {
   return (
     <svg {...base} className={className} aria-hidden="true">
-      <path d="m8 3-4 4 4 4M16 3l4 4-4 4M4 15h16" />
+      <rect x="4" y="4" width="16" height="16" rx="2" />
+      <path d="M8 12h8" />
     </svg>
   );
 }

@@ -30,13 +30,13 @@ function readDroppedFiles(dataTransfer: DataTransfer): { files: File[]; hasDirec
   return { files, hasDirectory };
 }
 type Props = {
-  workspace: string; version: number; changes: ReadonlyMap<string, ChangeKind>; activePath: string | null;
+  workspace: string; version: number; changes: ReadonlyMap<string, ChangeKind>; activePath: string | null; openRequest: number; visible: boolean;
   onOpen: (path: string) => void; createRequest: { id: number; kind: "file" | "folder" }; collapseRequest: number; onCreated: () => void;
   onMutate: (operations: FileOperation[]) => Promise<WorkspaceMutation | null>;
   revealRequest: { path: string; nonce: number } | null;
 };
 
-export function FileExplorer({ workspace, version, changes, activePath, onOpen, createRequest, collapseRequest, onCreated, onMutate, revealRequest }: Props) {
+export function FileExplorer({ workspace, version, changes, activePath, openRequest, visible, onOpen, createRequest, collapseRequest, onCreated, onMutate, revealRequest }: Props) {
   const [selected, setSelected] = useState<DirEntry | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [draft, setDraft] = useState<{ parent: string; kind: "file" | "folder" } | null>(null);
@@ -60,12 +60,15 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
   const busyRef = useRef(false);
   const reloadRequest = useRef(0);
   const openingRequest = useRef(0);
+  const autoRevealRequest = useRef(0);
+  const visibleRef = useRef(visible);
   const anchorPath = useRef<string | null>(null);
   const dragging = useRef<{ workspace: string; entries: DirEntry[] } | null>(null);
   const dragHover = useRef<{ path: string; timer: number } | null>(null);
   const dragHoverRequest = useRef(0);
   workspaceRef.current = workspace;
   expandedRef.current = expanded;
+  visibleRef.current = visible;
 
   const clearDragHover = () => {
     ++dragHoverRequest.current;
@@ -98,6 +101,11 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
     const row = Array.from(treeRef.current?.querySelectorAll<HTMLButtonElement>(".tree-row") ?? []).find((row) => row.title === path);
     if (scroll) row?.scrollIntoView({ block: "nearest" }); else row?.focus();
   });
+  // Automatic reveal only positions the tree; selection and editor focus belong to the user.
+  const scrollToPath = (path: string) => requestAnimationFrame(() => {
+    const row = Array.from(treeRef.current?.querySelectorAll<HTMLButtonElement>(".tree-row") ?? []).find((item) => item.title === path);
+    row?.scrollIntoView({ block: "nearest" });
+  });
 
   useEffect(() => {
     if (!workspace) return;
@@ -115,7 +123,11 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
         setRoot(entries);
         if (entries.length === 1 && entries[0].isDir) {
           const chain = await loadDirectoryChain(entries[0], api.listDirectory, () => !cancelled);
-          if (!cancelled) { setChildren(chain.children); setExpanded(new Set(chain.paths)); if (chain.leaf) focusPath(chain.leaf.path, true); }
+          if (!cancelled) {
+            setChildren((current) => ({ ...current, ...chain.children }));
+            setExpanded((current) => new Set([...current, ...chain.paths]));
+            if (chain.leaf) focusPath(chain.leaf.path, true);
+          }
         }
       } catch (reason: unknown) { if (!cancelled) setError(String(reason)); }
       finally { if (!cancelled) setLoading(false); }
@@ -142,10 +154,12 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
   }, [version]);
   useEffect(() => {
     if (!collapseRequest) return;
+    ++autoRevealRequest.current;
     setExpanded(new Set());
   }, [collapseRequest]);
   useEffect(() => {
     if (!revealRequest?.path) return;
+    ++autoRevealRequest.current;
     const currentWorkspace = workspace;
     const target = revealRequest.path;
     const directories = ancestorDirectories(target);
@@ -168,9 +182,43 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
     })();
     return () => { cancelled = true; };
   }, [revealRequest?.nonce]);
+  useEffect(() => {
+    if (!activePath || !workspace) return;
+    const currentWorkspace = workspace;
+    const target = activePath;
+    const directories = ancestorDirectories(target);
+    const request = ++autoRevealRequest.current;
+    const isCurrent = () => workspaceRef.current === currentWorkspace && autoRevealRequest.current === request;
+    let cancelled = false;
+    if (visibleEntries(root, expanded, children).some((entry) => entry.path === target && !entry.isDir)) {
+      if (visible) scrollToPath(target);
+      return;
+    }
+    if (!directories.length) return;
+    void (async () => {
+      try {
+        const loaded: Record<string, DirEntry[]> = {};
+        for (const directory of directories) {
+          const entries = await api.listDirectory(directory);
+          if (cancelled || !isCurrent()) return;
+          Object.defineProperty(loaded, directory, { value: entries, enumerable: true });
+        }
+        if (!Object.values(loaded).some((entries) => entries.some((entry) => entry.path === target && !entry.isDir))) return;
+        setChildren((current) => ({ ...current, ...loaded }));
+        setExpanded((current) => new Set([...current, ...directories]));
+        if (visibleRef.current) scrollToPath(target);
+      } catch {}
+    })();
+    return () => { cancelled = true; };
+  }, [activePath, workspace, openRequest]);
+  useEffect(() => {
+    if (!visible || !activePath) return;
+    scrollToPath(activePath);
+  }, [visible, activePath]);
 
   const beginCreate = (parent: string, kind: "file" | "folder") => {
     if (busyRef.current) return;
+    ++autoRevealRequest.current;
     setMenu(null); setRenaming(null); setError(null); setName(""); setDraft({ parent, kind });
     if (parent !== ".") {
       setExpanded((current) => new Set([...current, parent]));
@@ -205,6 +253,7 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
   const contextMenu = (event: MouseEvent, entry: DirEntry | null) => {
     event.preventDefault(); event.stopPropagation();
     if (busyRef.current) return;
+    ++autoRevealRequest.current;
     contextTrigger.current = event.currentTarget as HTMLElement;
     setSelected(entry);
     if (!entry || !selectedPaths.has(entry.path)) setSelectedPaths(new Set(entry ? [entry.path] : []));
@@ -219,6 +268,7 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
 
   const mutate = async (operations: FileOperation[]) => {
     if (busyRef.current || !operations.length) return null;
+    ++autoRevealRequest.current;
     const currentWorkspace = workspace;
     busyRef.current = true; setBusy(true); setMenu(null); setDropTarget(null); setError(null);
     ++openingRequest.current; ++reloadRequest.current;
@@ -323,6 +373,7 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
 
   async function toggle(entry: DirEntry) {
     if (busyRef.current) return;
+    ++autoRevealRequest.current;
     const request = ++openingRequest.current;
     if (expandedRef.current.has(entry.path)) { setExpanded((current) => { const next = new Set(current); next.delete(entry.path); return next; }); return; }
     const currentWorkspace = workspace;
@@ -336,6 +387,7 @@ export function FileExplorer({ workspace, version, changes, activePath, onOpen, 
   }
   const clickEntry = (entry: DirEntry, event: MouseEvent) => {
     if (busyRef.current) return;
+    ++autoRevealRequest.current;
     setSelected(entry);
     if (event.shiftKey && anchorPath.current) {
       const entries = visibleEntries(root, expanded, children);

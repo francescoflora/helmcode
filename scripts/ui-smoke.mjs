@@ -1199,6 +1199,7 @@ try {
       if (command === 'search_files') return [];
       if (command === 'search_text') {
         if (args.options.useRegex && args.query === '[') throw new Error('Espressione regolare non valida');
+        if (args.query === 'deep-target') return [{ path: 'src/auto-reveal/deep.txt', line: 1, column: 1, prefix: '', matched: 'deepTarget', suffix: '', replacement: args.replacement }];
         const text = args.documents.find(doc => doc.path === 'notes.unknown')?.text ?? window.__qaReplaceText;
         const results = []; let from = 0;
         while (args.query && from <= text.length) {
@@ -1239,6 +1240,31 @@ try {
   await pause(350);
   assert.equal(await evaluate(`window.__qaCalls.filter(call => call.command === 'search_text').length`), contentScans, 'Opening a clean result does not rescan project contents');
   assert.equal(await evaluate(`window.__qaCalls.filter(call => call.command === 'search_files').length`), filenameScans, 'Opening a clean result does not rescan filenames');
+  await evaluate(`(async () => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    await invoke('create_entry', { workspace: 'C:/Projects/helmcode', parent: 'src', name: 'auto-reveal', isDir: true });
+    await invoke('create_entry', { workspace: 'C:/Projects/helmcode', parent: 'src/auto-reveal', name: 'deep.txt', isDir: false });
+    await invoke('save_file', { workspace: 'C:/Projects/helmcode', path: 'src/auto-reveal/deep.txt', content: 'deepTarget' });
+  })()`);
+  await fillSearch('Cerca nel progetto', 'deep-target');
+  await until(`document.querySelectorAll('.search-result-row').length === 1`, 'Nested search result ready');
+  await evaluate(`document.querySelector('.search-result-row > button:first-child').click()`);
+  await until(`document.querySelector('.file-tab-select[aria-selected="true"]')?.title === 'src/auto-reveal/deep.txt' && document.querySelector('.cm-content')?.textContent === 'deepTarget'`, 'Nested search result opens in editor');
+  await evaluate(`document.querySelector('.activity-button[aria-label="File"]').click()`);
+  await until(`!!document.querySelector('.tree-row[title="src/auto-reveal/deep.txt"]')`, 'Opening a file expands its folder in the background');
+  const autoReveal = await evaluate(`(() => {
+    const row = document.querySelector('.tree-row[title="src/auto-reveal/deep.txt"]'), tree = document.querySelector('.explorer-tree');
+    const rowRect = row.getBoundingClientRect(), treeRect = tree.getBoundingClientRect();
+    return { current: row.getAttribute('aria-current'), selected: row.hasAttribute('data-selected'), visible: rowRect.top >= treeRect.top && rowRect.bottom <= treeRect.bottom, treeFocused: document.activeElement === row };
+  })()`);
+  assert.deepEqual(autoReveal, { current: 'true', selected: false, visible: true, treeFocused: false }, 'Automatic reveal scrolls and highlights the file without changing selection or focus');
+  await evaluate(`document.querySelector('.activity-button[aria-label="Cerca"]').click()`);
+  await until(`!!document.querySelector('input[aria-label="Cerca nel progetto"]')`, 'Return to search after automatic reveal');
+  await fillSearch('Cerca nel progetto', 'needle');
+  await fillSearch('Sostituisci con', 'thread');
+  await until(`document.querySelectorAll('.search-result-row').length === 2`, 'Original search results restored');
+  await evaluate(`document.querySelector('.search-result-row > button:first-child').click()`);
+  await until(`document.querySelector('.file-tab-select[aria-selected="true"]')?.title === 'notes.unknown' && document.querySelector('.cm-content')?.textContent === 'needle needle'`, 'Original file reopened for replacement');
   await screenshot('search-replace.png');
   await evaluate(`window.__qaReplacementEditor = document.querySelector('.cm-content'); void 0`);
   await evaluate(`document.querySelector('.search-replace-one').click()`);
