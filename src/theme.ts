@@ -30,6 +30,14 @@ const view = EditorView.theme(
       border: "none",
       paddingLeft: "8px",
     },
+    ".cm-foldGutter .cm-gutterElement": {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    ".cm-foldGutter span": {
+      lineHeight: "1",
+    },
     ".cm-activeLineGutter": {
       backgroundColor: "var(--editor-active-line, rgba(255,255,255,.06))",
       color: "var(--text, #f0f0f0)",

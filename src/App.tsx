@@ -64,7 +64,7 @@ const TerminalPanel = memo(TerminalPanelComponent);
 // Typing changes the tab text, but usually leaves Explorer's modified paths unchanged.
 const FileExplorer = memo(FileExplorerComponent, (previous, next) =>
   previous.workspace === next.workspace && previous.version === next.version
-  && previous.activePath === next.activePath && previous.createRequest === next.createRequest
+  && previous.activePath === next.activePath && previous.visible === next.visible && previous.openRequest === next.openRequest && previous.createRequest === next.createRequest
   && previous.collapseRequest === next.collapseRequest
   && previous.onOpen === next.onOpen && previous.onCreated === next.onCreated && previous.onMutate === next.onMutate
   && previous.revealRequest === next.revealRequest
@@ -91,6 +91,7 @@ export default function App() {
   const [workspaceOpenNonce, setWorkspaceOpenNonce] = useState(0);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
+  const [fileOpenRequest, setFileOpenRequest] = useState(0);
   const [diagnostics, setDiagnostics] = useState<Record<string, LspDiagnostic[]>>({});
   const [buildDiagnostics, setBuildDiagnostics] = useState<BuildDiagnostic[]>([]);
   const [reveal, setReveal] = useState<RevealRequest | null>(null);
@@ -373,6 +374,7 @@ export default function App() {
     setShowHistory(false);
     if (tabsRef.current.some((tab) => tab.path === path)) {
       setActivePath(path);
+      setFileOpenRequest((current) => current + 1);
       return true;
     }
     const openedWorkspace = workspaceRef.current;
@@ -381,6 +383,7 @@ export default function App() {
       if (workspaceRef.current !== openedWorkspace || fileMutationRef.current || !canActivate()) return false;
       setTabs((current) => current.some((tab) => tab.path === path) ? current : [...current, { ...makeTab(path, content), external }]);
       setActivePath(path);
+      setFileOpenRequest((current) => current + 1);
       return true;
     } catch (error) {
       notify(String(error));
@@ -1242,7 +1245,7 @@ export default function App() {
               <ActivityBar active={activeView} collapsed={sidebarCollapsed} modifiedCount={git.changes.length} problemCount={errorCount + warningCount} onSelect={toggleView} terminalOpen={terminalOpen} onToggleTerminals={() => setTerminalOpen((current) => !current)} />
               <aside className="project-sidebar" style={{ width: sidebarWidth, display: sidebarCollapsed ? "none" : "flex" }} aria-label="Pannello del progetto">
                 <SidebarHeader view={activeView} onCreate={(kind) => setExplorerCreateRequest((current) => ({ id: current.id + 1, kind }))} onRefresh={refreshSidebar} onCollapseAll={() => setExplorerCollapseRequest((value) => value + 1)} />
-                <div className="sidebar-content" hidden={activeView !== "explorer"}><FileExplorer createRequest={explorerCreateRequest} collapseRequest={explorerCollapseRequest} onCreated={refreshSidebar} workspace={workspace} version={explorerVersion} changes={changePaths} activePath={activePath} onOpen={openExplorerFile} onMutate={mutateFiles} revealRequest={explorerReveal} /></div>
+                <div className="sidebar-content" hidden={activeView !== "explorer"}><FileExplorer createRequest={explorerCreateRequest} collapseRequest={explorerCollapseRequest} onCreated={refreshSidebar} workspace={workspace} version={explorerVersion} changes={changePaths} activePath={activeTab?.external ? null : activePath} openRequest={fileOpenRequest} visible={activeView === "explorer" && !sidebarCollapsed && mode === "ide" && !showProjects} onOpen={openExplorerFile} onMutate={mutateFiles} revealRequest={explorerReveal} /></div>
                 <div className="sidebar-content" hidden={activeView !== "search"}><SearchPanel workspace={workspace} active={activeView === "search" && !sidebarCollapsed && mode === "ide" && !showProjects} tabs={tabs} version={explorerVersion} focusRequest={searchFocus} disabled={mutatingFiles} onOpenAt={openAt} onReplace={replaceInProject} /></div>
                 <div className="sidebar-content" hidden={activeView !== "git"}><GitPanel workspace={workspace} status={git} activePath={activePath} onReveal={revealInExplorer} onDiff={openDiff} onRevert={revertFile} onRevertAll={revertAll} onRefresh={refreshSidebar} onBeforeMerge={canMerge} onNotify={notify} /></div>
                 <div className="sidebar-content" hidden={activeView !== "build"}><BuildPanel problemsRequest={problemsRequest} workspace={workspace} version={tasksVersion} diagnostics={diagnostics} onDiagnosticsChange={setBuildDiagnostics} onBeforeRun={saveBeforeBuild} onOpenAt={openAt} /></div>

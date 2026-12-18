@@ -1,7 +1,7 @@
 {
   "name": "helmcode",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Editor desktop per Windows che unisce AI, codice e Git in un'unica interfaccia.",
   "license": "GPL-3.0-or-later",
   "type": "module",
@@ -52,7 +52,7 @@
     "style-mod": "^4.1.5"
   },
   "devDependencies": {
-    "@choochmeque/tauri-windows-bundle": "^0.2.0",
+    "@choochmeque/tauri-windows-bundle": "^0.3.0",
     "@tailwindcss/vite": "^4.3.4",
     "@tauri-apps/cli": "^2.12.4",
     "@types/node": "^26.6.6",
