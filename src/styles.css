@@ -104,10 +104,10 @@ button, input, select { transition: background-color 120ms, color 120ms, border-
 .sidebar-header .icon-button { width: 28px; height: 28px; }
 .search-input:focus-visible { outline: none; }
 .search-controls { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: stretch; gap: 6px 3px; padding: 8px 8px 4px 4px; border-bottom: 1px solid color-mix(in srgb, var(--overlay) 5%, transparent); }
-.search-scope { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.search-scope-button { height: 22px; padding: 0 7px; border: 1px solid transparent; border-radius: 3px; font-size: 11px; color: var(--muted); }
-.search-scope-button:hover:not(:disabled) { background: color-mix(in srgb, var(--overlay) 8%, transparent); color: var(--text); }
-.search-scope-button.is-active { border-color: color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.search-scope { display: inline-flex; align-items: center; gap: 2px; min-width: 0; padding: 2px; border: 1px solid color-mix(in srgb, var(--overlay) 10%, transparent); border-radius: 6px; background: color-mix(in srgb, var(--overlay) 7%, transparent); }
+.search-scope-button { height: 22px; padding: 0 4px; border: 0; border-radius: 4px; font-size: 10px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--muted); }
+.search-scope-button:hover:not(:disabled):not(.is-active) { background: color-mix(in srgb, var(--overlay) 8%, transparent); color: var(--text); }
+.search-scope-button.is-active { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 .search-scope-button:disabled { opacity: .35; cursor: default; }
 .search-expand { display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--muted); border-radius: 3px; }
 .search-expand:hover { color: var(--text); background: color-mix(in srgb, var(--overlay) 6%, transparent); }

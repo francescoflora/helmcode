@@ -46,7 +46,7 @@ const view = EditorView.theme(
       lineHeight: "0",
       color: "var(--muted, #a6a6a6)",
       opacity: "0",
-      transition: "opacity 120ms ease, color 120ms ease",
+      transition: "opacity 300ms ease, color 120ms ease",
     },
     ".cm-gutters:hover .cm-foldGutter .cm-gutterElement span[title='Fold line'], .cm-gutters:hover .cm-foldGutter .cm-gutterElement span[title='Unfold line']": {
       opacity: "1",

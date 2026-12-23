@@ -63,6 +63,7 @@ export type SearchOptions = {
   preserveCase: boolean;
 };
 export type SearchDocument = { path: string; text: string; savedText: string };
+export type EditorSearch = Pick<SearchOptions, "caseSensitive" | "wholeWord" | "useRegex"> & { query: string };
 export type ReplaceRequest = SearchOptions & {
   query: string;
   replacement: string;
