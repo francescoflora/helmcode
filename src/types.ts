@@ -44,6 +44,8 @@ export type WorkspaceMode = "ai" | "ide";
 
 export type ActivityView = "explorer" | "search" | "git" | "build";
 
+export type SearchScope = "file" | "project";
+
 export type SearchMatch = {
   path: string;
   line: number;

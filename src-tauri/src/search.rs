@@ -95,7 +95,7 @@ pub fn search_files(root: &Path, query: &str, limit: usize) -> Result<Vec<FileMa
 
 #[cfg(test)]
 pub fn search(root: &Path, query: &str, case_sensitive: bool, limit: usize) -> Result<Vec<SearchMatch>> {
-    search_with_options(root, query, &SearchOptions { case_sensitive, ..Default::default() }, &[], None, limit)
+    search_with_options(root, query, &SearchOptions { case_sensitive, ..Default::default() }, &[], None, limit, None)
 }
 
 struct SearchQuery<'a> {

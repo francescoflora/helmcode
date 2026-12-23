@@ -11,7 +11,6 @@ import { useEffect, useRef, useState } from "react";
 import { helmcodeTheme } from "../theme";
 import { detectIndentUnit, getLanguageDescription, languageName } from "../lib/languages";
 import { externalTextChange, externalTextTransaction } from "../lib/editorChanges";
-import { wordHighlightExtension } from "../lib/editorHighlights";
 import { intelligenceExtension, installLanguageServer, navigateSymbol, syncIntelligence, type IntelligenceStatus, type NavigationKind, type NavigationTarget } from "../lib/intelligence";
 import { isTauri, onLspInstallProgress } from "../lib/tauri";
 import type { LspDiagnostic, LspPosition, RevealRequest, Tab } from "../types";
@@ -61,10 +60,11 @@ type Props = {
   onChange: (path: string, content: string) => void;
   onSave: (path: string) => void;
   onNavigate: (target: NavigationTarget) => Promise<void>;
+  onFindInFile: () => void;
   onScroller?: (element: HTMLElement | null) => void;
 };
 
-export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSave, onNavigate, onScroller, locked = false }: Props) {
+export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSave, onNavigate, onFindInFile, onScroller, locked = false }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const editabilityRef = useRef<Compartment | null>(null);
@@ -73,6 +73,7 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSa
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
   const onNavigateRef = useRef(onNavigate);
+  const onFindInFileRef = useRef(onFindInFile);
   const onScrollerRef = useRef(onScroller);
   const navigateRef = useRef<(kind: NavigationKind, offset?: number) => void>(() => undefined);
   const navigationRequest = useRef(0);
@@ -91,6 +92,7 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSa
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
   onNavigateRef.current = onNavigate;
+  onFindInFileRef.current = onFindInFile;
   onScrollerRef.current = onScroller;
 
   navigateRef.current = (kind, offset) => {
@@ -256,7 +258,6 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSa
           activeDark: "var(--editor-indent-guide-active)",
         },
       }),
-      wordHighlightExtension,
       helmcodeTheme,
       colorScheme.of(EditorView.darkTheme.of(document.documentElement.dataset.theme !== "light")),
       lintGutter(),
@@ -285,6 +286,7 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSa
         { key: "Tab", run: (view) => hasNextSnippetField(view.state) ? nextSnippetField(view) : false },
         { key: "Shift-Tab", run: (view) => hasPrevSnippetField(view.state) ? prevSnippetField(view) : false },
         { key: "Tab", run: insertIndent, shift: unindentSelection, preventDefault: true },
+        { key: "Mod-f", preventDefault: true, run: () => { onFindInFileRef.current(); return true; } },
         { key: "F12", preventDefault: true, run: () => { navigateRef.current("definition"); return true; } },
         { key: "Mod-F12", preventDefault: true, run: () => { navigateRef.current("implementation"); return true; } },
         { key: "Mod-Shift-F12", preventDefault: true, run: () => { navigateRef.current("declaration"); return true; } },

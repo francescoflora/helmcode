@@ -35,8 +35,39 @@ const view = EditorView.theme(
       alignItems: "center",
       justifyContent: "center",
     },
-    ".cm-foldGutter span": {
-      lineHeight: "1",
+    ".cm-foldGutter .cm-gutterElement span[title='Fold line'], .cm-foldGutter .cm-gutterElement span[title='Unfold line']": {
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      width: "16px",
+      height: "16px",
+      padding: "0",
+      fontSize: "0",
+      lineHeight: "0",
+      color: "var(--muted, #a6a6a6)",
+      opacity: "0",
+      transition: "opacity 120ms ease, color 120ms ease",
+    },
+    ".cm-gutters:hover .cm-foldGutter .cm-gutterElement span[title='Fold line'], .cm-gutters:hover .cm-foldGutter .cm-gutterElement span[title='Unfold line']": {
+      opacity: "1",
+      color: "var(--secondary, #d4d4d4)",
+    },
+    ".cm-foldGutter .cm-gutterElement span[title='Fold line']:hover, .cm-foldGutter .cm-gutterElement span[title='Unfold line']:hover": {
+      color: "var(--text, #f0f0f0)",
+    },
+    ".cm-foldGutter .cm-gutterElement span[title='Fold line']::before, .cm-foldGutter .cm-gutterElement span[title='Unfold line']::before": {
+      content: '""',
+      display: "block",
+      width: "6px",
+      height: "6px",
+      borderRight: "1.5px solid currentColor",
+      borderBottom: "1.5px solid currentColor",
+    },
+    ".cm-foldGutter .cm-gutterElement span[title='Fold line']::before": {
+      transform: "translateY(-1.5px) rotate(45deg)",
+    },
+    ".cm-foldGutter .cm-gutterElement span[title='Unfold line']::before": {
+      transform: "translateX(-1.5px) rotate(-45deg)",
     },
     ".cm-activeLineGutter": {
       backgroundColor: "var(--editor-active-line, rgba(255,255,255,.06))",
@@ -45,19 +76,17 @@ const view = EditorView.theme(
     ".cm-activeLine": {
       backgroundColor: "var(--editor-active-line, rgba(255,255,255,.04))",
     },
-    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
-      backgroundColor: "var(--editor-occurrence-main, var(--editor-occurrence, var(--search-match, rgba(78,149,255,.25))))",
-      borderRadius: "2px",
-      boxShadow: "inset 0 0 0 1px var(--editor-occurrence-border, transparent)",
+    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, &:not(.cm-focused) .cm-selectionBackground": {
+      backgroundColor: "var(--editor-selection, #264f78)",
     },
-    "&:not(.cm-focused) .cm-selectionBackground": {
-      backgroundColor: "var(--editor-occurrence, var(--search-match, rgba(78,149,255,.25)))",
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground.cm-selectionBackground, &:not(.cm-focused) > .cm-scroller > .cm-selectionLayer .cm-selectionBackground.cm-selectionBackground": {
+      backgroundColor: "var(--editor-selection, #264f78)",
     },
     "::selection": {
-      backgroundColor: "var(--editor-occurrence-main, var(--editor-occurrence, var(--search-match, rgba(78,149,255,.25))))",
+      backgroundColor: "var(--editor-selection, #264f78)",
     },
     ".cm-content .cm-selectionMatch": {
-      backgroundColor: "var(--editor-selection, var(--selection, rgba(255,255,255,.10)))",
+      backgroundColor: "var(--editor-selection, #264f78)",
       borderRadius: "0",
       boxShadow: "none",
     },
@@ -75,11 +104,11 @@ const view = EditorView.theme(
       color: "var(--secondary, #d4d4d4)",
     },
     ".cm-searchMatch": {
-      backgroundColor: "var(--search-match, rgba(78,149,255,.25))",
-      outline: "1px solid var(--search-match-border, rgba(78,149,255,.45))",
+      backgroundColor: "var(--editor-selection, #264f78)",
+      outline: "none",
     },
     ".cm-searchMatch.cm-searchMatch-selected": {
-      backgroundColor: "var(--selection, rgba(255,255,255,.18))",
+      backgroundColor: "var(--editor-selection, #264f78)",
     },
     ".cm-tooltip": {
       backgroundColor: "var(--color-elevated, #2d2d2d)",

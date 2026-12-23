@@ -523,20 +523,21 @@ try {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
   }
-  await until(`!!document.querySelector('.cm-selectionMatch-main') && document.querySelectorAll('.cm-selectionMatch').length >= 2`, 'Word under cursor highlights every occurrence');
+  await pause(150);
+  assert.equal(await evaluate(`document.querySelectorAll('.cm-selectionMatch, .cm-selectionMatch-main').length`), 0, 'Word under cursor is not highlighted');
   for (let index = 0; index < "greeting".length; index++) {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', modifiers: 8, windowsVirtualKeyCode: 39 });
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', modifiers: 8, windowsVirtualKeyCode: 39 });
   }
-  await until(`!!document.querySelector('.cm-selectionBackground')`, 'Selected text draws a stronger selection layer');
+  await until(`!!document.querySelector('.cm-selectionBackground')`, 'Selected text draws the selection layer');
   assert.equal(await evaluate(`(() => {
     const selection = document.querySelector('.cm-selectionBackground');
     const occurrence = document.querySelector('.cm-selectionMatch');
     if (!selection || !occurrence) return false;
     const selectedColor = getComputedStyle(selection).backgroundColor;
     const occurrenceColor = getComputedStyle(occurrence).backgroundColor;
-    return selectedColor !== 'rgba(0, 0, 0, 0)' && selectedColor !== occurrenceColor;
-  })()`), true, 'Selection is more visible than other occurrences');
+    return selectedColor !== 'rgba(0, 0, 0, 0)' && selectedColor === occurrenceColor;
+  })()`), true, 'Selection uses the same highlight as other occurrences');
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 });
   await screenshot('helm.png');
@@ -807,6 +808,35 @@ try {
   };
   await openFixture('Main.java', 'class Main');
   await until(`document.querySelector('.intelligence-status')?.dataset.state === 'ready'`, 'Java language server status');
+  await until(`!!document.querySelector('.cm-foldGutter .cm-gutterElement span[title="Fold line"]')`, 'Fold markers exist');
+  const contentPoint = await evaluate(`(() => { const rect = document.querySelector('.cm-content').getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + 40 }; })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...contentPoint });
+  await pause(180);
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('.cm-foldGutter .cm-gutterElement span[title="Fold line"]')).opacity`), '0', 'Fold arrows are hidden outside the gutter');
+  const gutterPoint = await evaluate(`(() => { const rect = document.querySelector('.cm-gutters').getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + 40 }; })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...gutterPoint });
+  await until(`getComputedStyle(document.querySelector('.cm-foldGutter .cm-gutterElement span[title="Fold line"]')).opacity === '1'`, 'Fold arrows appear on gutter hover');
+  const foldTransform = await evaluate(`getComputedStyle(document.querySelector('.cm-foldGutter .cm-gutterElement span[title="Fold line"]'), '::before').transform`);
+  const foldPoint = await evaluate(`(() => { const rect = document.querySelector('.cm-foldGutter .cm-gutterElement span[title="Fold line"]').getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...foldPoint });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...foldPoint });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...foldPoint });
+  await until(`Array.from(document.querySelectorAll('.cm-foldGutter .cm-gutterElement span[title="Unfold line"]')).some(span => getComputedStyle(span).visibility !== 'hidden')`, 'Fold click collapses the block');
+  const unfoldTransform = await evaluate(`(() => {
+    const span = Array.from(document.querySelectorAll('.cm-foldGutter .cm-gutterElement span[title="Unfold line"]')).find(item => getComputedStyle(item).visibility !== 'hidden');
+    return span && getComputedStyle(span, '::before').transform;
+  })()`);
+  assert.notEqual(foldTransform, unfoldTransform, 'Expanded and collapsed chevrons point in different directions');
+  assert.notEqual(foldTransform, 'none', 'Fold chevron uses a CSS transform');
+  const unfoldPoint = await evaluate(`(() => {
+    const span = Array.from(document.querySelectorAll('.cm-foldGutter .cm-gutterElement span[title="Unfold line"]')).find(item => getComputedStyle(item).visibility !== 'hidden');
+    const rect = span.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...unfoldPoint });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...unfoldPoint });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...unfoldPoint });
+  await until(`!Array.from(document.querySelectorAll('.cm-foldGutter .cm-gutterElement span[title="Unfold line"]')).some(span => getComputedStyle(span).visibility !== 'hidden')`, 'Fold click expands the block again');
   await mouseSymbol('pri', 'pri');
   await key('End', 'End', 35);
   await key(' ', 'Space', 32, 2);
@@ -1199,6 +1229,7 @@ try {
       if (command === 'search_files') return [];
       if (command === 'search_text') {
         if (args.options.useRegex && args.query === '[') throw new Error('Espressione regolare non valida');
+        if (args.path && args.path !== 'notes.unknown') return [];
         if (args.query === 'deep-target') return [{ path: 'src/auto-reveal/deep.txt', line: 1, column: 1, prefix: '', matched: 'deepTarget', suffix: '', replacement: args.replacement }];
         const text = args.documents.find(doc => doc.path === 'notes.unknown')?.text ?? window.__qaReplaceText;
         const results = []; let from = 0;
@@ -1288,6 +1319,27 @@ try {
   await evaluate(`document.querySelector('input[aria-label="Sostituisci con"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))`);
   await until(`document.querySelector('.cm-content')?.textContent === 'done done'`, 'Ctrl Enter replaces all');
   assert.equal(await evaluate(`window.__qaCalls.filter(call => call.command === 'replace_text').at(-1).args.request.path ?? null`), null, 'Global replacement scope');
+  await evaluate(`document.querySelector('.cm-content').focus()`);
+  const fileSearchScans = await evaluate(`window.__qaCalls.filter(call => call.command === 'search_files').length`);
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'f', code: 'KeyF', modifiers: 2, windowsVirtualKeyCode: 70 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'f', code: 'KeyF', modifiers: 2, windowsVirtualKeyCode: 70 });
+  await until(`document.activeElement?.getAttribute('aria-label') === 'Cerca nel file'`, 'Ctrl F opens sidebar search scoped to the current file');
+  assert.equal(await evaluate(`document.querySelectorAll('.cm-panel.cm-search, .cm-search').length`), 0, 'Ctrl F never opens the bottom editor search panel');
+  await until(`window.__qaCalls.filter(call => call.command === 'search_text').at(-1)?.args.path === 'notes.unknown'`, 'File-scoped search passes the active file');
+  await fillSearch('Cerca nel file', 'done');
+  await until(`document.querySelectorAll('.search-result-row').length === 2`, 'File-scoped results ready');
+  assert.equal(await evaluate(`window.__qaCalls.filter(call => call.command === 'search_files').length`), fileSearchScans, 'File-scoped search skips filename scans');
+  await fillSearch('Sostituisci con', 'inside-file');
+  await until(`document.querySelector('.search-match-added')?.textContent === 'inside-file' && !document.querySelector('button[aria-label="Sostituisci tutto"]').disabled`, 'File-scoped replacement preview ready');
+  await evaluate(`document.querySelector('button[aria-label="Sostituisci tutto"]').click()`);
+  await until(`document.querySelector('.cm-content')?.textContent === 'inside-file inside-file'`, 'File-scoped replacement updates only the active file');
+  assert.equal(await evaluate(`window.__qaCalls.filter(call => call.command === 'replace_text').at(-1).args.request.path`), 'notes.unknown', 'Replace all in file scope targets the active file');
+  await evaluate(`document.querySelector('.cm-content').focus()`);
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'z', code: 'KeyZ', modifiers: 2, windowsVirtualKeyCode: 90 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'z', code: 'KeyZ', modifiers: 2, windowsVirtualKeyCode: 90 });
+  await until(`document.querySelector('.cm-content')?.textContent === 'done done'`, 'Ctrl Z restores the file-scoped replacement');
+  await evaluate(`[...document.querySelectorAll('.search-scope-button')].find(button => button.textContent === 'Progetto').click()`);
+  await until(`!!document.querySelector('input[aria-label="Cerca nel progetto"]')`, 'Scope toggle returns to project search');
   await evaluate(`document.querySelector('button[aria-label="Usa espressione regolare"]').click()`);
   await fillSearch('Cerca nel progetto', '[');
   await until(`document.querySelector('.sidebar-content:not([hidden])').textContent.includes('Espressione regolare non valida')`, 'Invalid regex is reported');
@@ -1297,6 +1349,16 @@ try {
   await evaluate(`document.querySelector('button[aria-label="Usa espressione regolare"]').click()`);
   await fillSearch('Cerca nel progetto', 'done');
   await until(`document.querySelectorAll('.search-result-row').length === 2`, 'Literal results restored');
+  assert.equal(await evaluate(`(() => {
+    const match = document.querySelector('.search-match');
+    if (!match) return false;
+    const probe = document.createElement('span');
+    probe.style.backgroundColor = 'var(--editor-selection)';
+    document.body.appendChild(probe);
+    const expected = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return getComputedStyle(match).backgroundColor === expected;
+  })()`), true, 'Search matches use the editor selection highlight');
   await evaluate(`document.querySelector('.activity-button[aria-label="File"]').click()`);
   const hiddenScans = await evaluate(`window.__qaCalls.filter(call => call.command === 'search_text' || call.command === 'search_files').length`);
   await fillSearch('Cerca nel progetto', 'thread');

@@ -74,8 +74,8 @@ export const api = {
     invoke<void>("pty_resize", { id, rows, cols }),
   ptySnapshot: (id: string) => invoke<number[]>("pty_snapshot", { id }),
   ptyClose: (id: string) => invoke<void>("pty_close", { id }),
-  searchText: (query: string, caseSensitive: boolean, options?: SearchOptions, documents: SearchDocument[] = [], replacement?: string) =>
-    invoke<SearchMatch[]>("search_text", { query, caseSensitive, options, documents, replacement }),
+  searchText: (query: string, caseSensitive: boolean, options?: SearchOptions, documents: SearchDocument[] = [], replacement?: string, path?: string) =>
+    invoke<SearchMatch[]>("search_text", { query, caseSensitive, options, documents, replacement, path }),
   replaceText: (expectedWorkspace: string, request: ReplaceRequest, documents: SearchDocument[]) =>
     invoke<ReplaceResult>("replace_text", { expectedWorkspace, request, documents }),
   searchFiles: (query: string) => invoke<FileMatch[]>("search_files", { query }),

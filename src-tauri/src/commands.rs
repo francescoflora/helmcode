@@ -368,11 +368,12 @@ pub async fn search_text(
     options: Option<SearchOptions>,
     documents: Option<Vec<SearchDocument>>,
     replacement: Option<String>,
+    path: Option<String>,
 ) -> CommandResult<Vec<SearchMatch>> {
     let workspace = state.workspace_root();
     tauri::async_runtime::spawn_blocking(move || {
         let options = options.unwrap_or(SearchOptions { case_sensitive, ..Default::default() });
-        search::search_with_options(&workspace, &query, &options, &documents.unwrap_or_default(), replacement.as_deref(), 200)
+        search::search_with_options(&workspace, &query, &options, &documents.unwrap_or_default(), replacement.as_deref(), 200, path.as_deref())
     })
     .await
     .map_err(|error| error.to_string())?

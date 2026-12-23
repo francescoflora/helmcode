@@ -363,16 +363,21 @@ pub fn search_with_options(
     documents: &[SearchDocument],
     replacement: Option<&str>,
     limit: usize,
+    scope: Option<&str>,
 ) -> Result<Vec<SearchMatch>> {
     let matcher = Matcher::new(query, options)?;
     let root = dunce::canonicalize(root)?;
+    let paths = match scope {
+        Some(path) => FilePaths::scoped(&root, path)?,
+        None => FilePaths::new(&root),
+    };
     let documents: HashMap<_, _> = documents
         .iter()
         .map(|doc| (doc.path.as_str(), doc))
         .collect();
     let mut results = Vec::new();
     let limit = limit.max(1);
-    for absolute in FilePaths::new(&root) {
+    for absolute in paths {
         let path = absolute
             .strip_prefix(&root)?
             .to_string_lossy()
@@ -581,6 +586,7 @@ mod tests {
             &[],
             Some(&req.replacement),
             200,
+            None,
         )
         .unwrap();
         assert_eq!(preview.len(), 200);
@@ -614,13 +620,57 @@ mod tests {
     }
 
     #[test]
+    fn scoped_search_stays_in_the_requested_file_and_uses_dirty_buffers() {
+        let workspace = Workspace::new(&[("a", "foo one"), ("b", "foo two")]);
+        let matches = search_with_options(
+            &workspace.0,
+            "foo",
+            &SearchOptions::default(),
+            &[],
+            None,
+            200,
+            Some("a"),
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, "a");
+        let docs = vec![SearchDocument {
+            path: "a".into(),
+            text: "unsaved foo foo".into(),
+            saved_text: "foo one".into(),
+        }];
+        let matches = search_with_options(
+            &workspace.0,
+            "foo",
+            &SearchOptions::default(),
+            &docs,
+            None,
+            200,
+            Some("a"),
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].path, "a");
+        assert!(search_with_options(
+            &workspace.0,
+            "foo",
+            &SearchOptions::default(),
+            &[],
+            None,
+            200,
+            Some("../outside"),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn supports_whole_words_case_sensitive_search_and_unicode() {
         let workspace = Workspace::new(&[("a", "😀CAFÉ café cafeteria café_suffix\r\n")]);
         let mut req = request("café", "$1");
         req.options.whole_word = true;
         req.options.case_sensitive = true;
         let preview =
-            search_with_options(&workspace.0, &req.query, &req.options, &[], None, 200).unwrap();
+            search_with_options(&workspace.0, &req.query, &req.options, &[], None, 200, None).unwrap();
         assert_eq!(preview.len(), 1);
         assert_eq!(preview[0].column, 8);
         assert_eq!(replace(&workspace.0, &req, &[]).unwrap().count, 1);
@@ -639,6 +689,7 @@ mod tests {
             &[],
             Some(&req.replacement),
             200,
+            None,
         )
         .unwrap();
         assert_eq!(preview[0].replacement.as_deref(), Some("bar12$"));
@@ -668,7 +719,7 @@ mod tests {
         }];
         let req = request("foo", "bar");
         assert_eq!(
-            search_with_options(&workspace.0, "foo", &req.options, &docs, None, 200)
+            search_with_options(&workspace.0, "foo", &req.options, &docs, None, 200, None)
                 .unwrap()
                 .len(),
             3
@@ -766,6 +817,7 @@ mod tests {
             &[],
             None,
             200,
+            None,
         )
         .unwrap();
         assert_eq!(

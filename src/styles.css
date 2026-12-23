@@ -104,6 +104,11 @@ button, input, select { transition: background-color 120ms, color 120ms, border-
 .sidebar-header .icon-button { width: 28px; height: 28px; }
 .search-input:focus-visible { outline: none; }
 .search-controls { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: stretch; gap: 6px 3px; padding: 8px 8px 4px 4px; border-bottom: 1px solid color-mix(in srgb, var(--overlay) 5%, transparent); }
+.search-scope { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.search-scope-button { height: 22px; padding: 0 7px; border: 1px solid transparent; border-radius: 3px; font-size: 11px; color: var(--muted); }
+.search-scope-button:hover:not(:disabled) { background: color-mix(in srgb, var(--overlay) 8%, transparent); color: var(--text); }
+.search-scope-button.is-active { border-color: color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.search-scope-button:disabled { opacity: .35; cursor: default; }
 .search-expand { display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--muted); border-radius: 3px; }
 .search-expand:hover { color: var(--text); background: color-mix(in srgb, var(--overlay) 6%, transparent); }
 .search-field { display: flex; align-items: center; gap: 1px; height: 32px; padding: 0 3px 0 7px; border: 1px solid color-mix(in srgb, var(--overlay) 12%, transparent); border-radius: 4px; background: var(--color-elevated); }
@@ -117,6 +122,7 @@ button, input, select { transition: background-color 120ms, color 120ms, border-
 .search-result-row > button:first-child { min-width: 0; flex: 1; }
 .search-replace-one { margin-right: 3px; opacity: 0; }
 .search-result-row:hover .search-replace-one, .search-result-row:focus-within .search-replace-one { opacity: 1; }
+.search-match { background: var(--editor-selection); color: var(--text); }
 .search-match-removed { background: color-mix(in srgb, var(--danger) 17%, transparent); color: var(--danger); text-decoration: line-through; }
 .search-match-added { background: color-mix(in srgb, var(--success, #73b98b) 22%, transparent); color: var(--success, #73b98b); }
 .tree-row { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; padding: 2px 6px; border-radius: 4px; text-align: left; font-size: 13px; color: var(--secondary); }

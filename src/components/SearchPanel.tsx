@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { api } from "../lib/tauri";
-import type { FileMatch, ReplaceRequest, ReplaceResult, SearchDocument, SearchMatch, SearchOptions, Tab } from "../types";
+import type { FileMatch, ReplaceRequest, ReplaceResult, SearchDocument, SearchMatch, SearchOptions, SearchScope, Tab } from "../types";
 import { ChevronRightIcon, XIcon } from "./Icons";
 import { FileTypeIcon } from "./FileTypeIcon";
 
@@ -9,17 +9,19 @@ type Props = {
   workspace: string;
   active: boolean;
   tabs: Tab[];
+  activeTab: Tab | null;
   version: number;
-  focusRequest: { nonce: number; replace: boolean };
+  focusRequest: { nonce: number; replace: boolean; scope?: SearchScope };
   disabled: boolean;
   onOpenAt: (path: string, line: number, column: number) => void;
   onReplace: (request: ReplaceRequest) => Promise<ReplaceResult>;
 };
 
-export function SearchPanel({ workspace, active, tabs, version, focusRequest, disabled, onOpenAt, onReplace }: Props) {
+export function SearchPanel({ workspace, active, tabs, activeTab, version, focusRequest, disabled, onOpenAt, onReplace }: Props) {
   const [query, setQuery] = useState("");
   const [replacement, setReplacement] = useState("");
   const [replaceOpen, setReplaceOpen] = useState(false);
+  const [scope, setScope] = useState<SearchScope>("project");
   const [options, setOptions] = useState<SearchOptions>({ caseSensitive: false, wholeWord: false, useRegex: false, preserveCase: false });
   const [refresh, setRefresh] = useState(0);
   const [replacing, setReplacing] = useState(false);
@@ -50,11 +52,15 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
     return documentsRef.current = dirty.map((tab) => ({ path: tab.path, text: tab.content, savedText: tab.savedContent }));
   }, [tabs]);
   const previewReplacement = replaceOpen ? replacement : undefined;
-  const searchContext = useMemo(() => ({}), [query, workspace, options, documents, version, refresh, previewReplacement]);
+  const canSearchFile = Boolean(activeTab && !activeTab.external);
+  const filePath = scope === "file" && activeTab && !activeTab.external ? activeTab.path : null;
+  const fileUnavailable = scope === "file" && !filePath;
+  const searchContext = useMemo(() => ({}), [query, workspace, options, documents, version, refresh, previewReplacement, scope, filePath]);
   const [completedSearch, setCompletedSearch] = useState<object | null>(null);
 
   useEffect(() => {
     if (!focusRequest.nonce) return;
+    if (focusRequest.scope) setScope(focusRequest.scope);
     if (focusRequest.replace) setReplaceOpen(true);
     queryRef.current?.focus();
     queryRef.current?.select();
@@ -65,6 +71,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
     fileRequestRef.current += 1;
     setQuery("");
     setReplacement("");
+    setScope("project");
     setMessage(null);
     setCollapsedFiles(new Set());
     setResults([]);
@@ -82,7 +89,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
       setContentLoading(false);
       return;
     }
-    if (!query) {
+    if (fileUnavailable || !query) {
       setResults([]);
       setError(null);
       setContentLoading(false);
@@ -93,7 +100,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
     setError(null);
     setResults([]);
     const timer = window.setTimeout(() => {
-      api.searchText(query, options.caseSensitive, options, documents, previewReplacement)
+      api.searchText(query, options.caseSensitive, options, documents, previewReplacement, filePath ?? undefined)
         .then((contentMatches) => {
           if (requestRef.current !== request) return;
           setResults(contentMatches);
@@ -111,7 +118,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
     }, 250);
 
     return () => { window.clearTimeout(timer); if (requestRef.current === request) requestRef.current += 1; };
-  }, [active, disabled, query, workspace, options, documents, version, refresh, previewReplacement, searchContext]);
+  }, [active, disabled, query, workspace, options, documents, version, refresh, previewReplacement, searchContext, filePath, fileUnavailable]);
 
   useEffect(() => {
     const request = ++fileRequestRef.current;
@@ -119,7 +126,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
       setFilesLoading(false);
       return;
     }
-    if (!query.trim()) {
+    if (scope === "file" || !query.trim()) {
       setFiles([]);
       setFileError(null);
       setFilesLoading(false);
@@ -138,7 +145,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
       });
     }, 250);
     return () => { window.clearTimeout(timer); if (fileRequestRef.current === request) fileRequestRef.current += 1; };
-  }, [active, disabled, query, workspace, version, refresh]);
+  }, [active, disabled, query, workspace, version, refresh, scope]);
 
   const groups = useMemo(() => {
     const map = new Map<string, SearchMatch[]>();
@@ -154,7 +161,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
   const total = files.length + results.length;
   const loading = contentLoading || filesLoading;
   const busy = disabled || replacing;
-  const canReplace = active && !busy && !contentLoading && !error && completedSearch === searchContext && results.length > 0;
+  const canReplace = active && !busy && !fileUnavailable && !contentLoading && !error && completedSearch === searchContext && results.length > 0;
   const visibleError = error ?? fileError;
   const toggleOption = (key: keyof SearchOptions) => { setOptions((current) => ({ ...current, [key]: !current[key] })); setMessage(null); };
   const runReplace = async (path?: string, match?: SearchMatch) => {
@@ -166,7 +173,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
     setError(null);
     setMessage(null);
     try {
-      const result = await onReplace({ query, replacement, ...options, path, match });
+      const result = await onReplace({ query, replacement, ...options, path: path ?? filePath ?? undefined, match });
       if (workspaceRef.current !== requestedWorkspace) return;
       setMessage(`${result.count} ${result.count === 1 ? "occorrenza sostituita" : "occorrenze sostituite"} in ${result.documents.length} file.`);
     } catch (reason) {
@@ -185,14 +192,18 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
           <ChevronRightIcon className={`h-4 w-4 ${replaceOpen ? "rotate-90" : ""}`} />
         </button>
         <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="search-scope" role="group" aria-label="Ambito di ricerca">
+          <button type="button" className={`search-scope-button ${scope === "file" ? "is-active" : ""}`} aria-pressed={scope === "file"} disabled={!canSearchFile} title={canSearchFile ? `Cerca in ${activeTab?.name}` : "Apri un file modificabile per cercare al suo interno"} onClick={() => { setScope("file"); setMessage(null); }}>File corrente</button>
+          <button type="button" className={`search-scope-button ${scope === "project" ? "is-active" : ""}`} aria-pressed={scope === "project"} onClick={() => { setScope("project"); setMessage(null); }}>Progetto</button>
+        </div>
         <div className="search-field">
           <input
             ref={queryRef}
-            aria-label="Cerca nel progetto"
+            aria-label={scope === "file" ? "Cerca nel file" : "Cerca nel progetto"}
             value={query}
             onChange={(event) => { setQuery(event.target.value); setMessage(null); }}
             onKeyDown={(event) => { if (event.key === "Enter") setRefresh((value) => value + 1); if (event.key === "ArrowDown" && replaceOpen) { event.preventDefault(); replaceRef.current?.focus(); } }}
-            placeholder="Cerca"
+            placeholder={scope === "file" ? `Cerca in ${activeTab?.name ?? "file"}` : "Cerca"}
             spellCheck={false}
             autoCorrect="off"
             autoCapitalize="off"
@@ -211,7 +222,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
               onKeyDown={(event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void runReplace(); } if (event.key === "Escape") { setReplaceOpen(false); queryRef.current?.focus(); } }} />
             <SearchOption label="Mantieni maiuscole/minuscole" active={options.preserveCase} onClick={() => toggleOption("preserveCase")}>AB</SearchOption>
           </div>
-          <button type="button" className="search-action" disabled={!canReplace} aria-label="Sostituisci tutto" title="Sostituisci tutto (Ctrl+Invio)" onClick={() => void runReplace()}><ReplaceIcon all /></button>
+          <button type="button" className="search-action" disabled={!canReplace} aria-label="Sostituisci tutto" title={scope === "file" && activeTab ? `Sostituisci tutto in ${activeTab.name} (Ctrl+Invio)` : "Sostituisci tutto (Ctrl+Invio)"} onClick={() => void runReplace()}><ReplaceIcon all /></button>
         </div>}
         </div>
         {query && <div className="col-start-2 flex items-center justify-end">
@@ -221,7 +232,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
 
       {message && <div role="status" className="px-3 py-2 text-xs text-[var(--secondary)]">{message}</div>}
 
-      {searching && <div className="flex shrink-0 items-center justify-between px-3 py-1.5 text-xs text-[var(--muted)]">
+      {searching && !fileUnavailable && <div className="flex shrink-0 items-center justify-between px-3 py-1.5 text-xs text-[var(--muted)]">
         <span>
           {replacing ? "Sostituzione…" : loading
             ? "Ricerca…"
@@ -234,12 +245,15 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
         {loading && total === 0 && (
           <div className="px-2 py-3 text-xs text-[var(--muted)]">Ricerca in corso…</div>
         )}
+        {fileUnavailable && (
+          <div className="px-2 py-3 text-xs text-[var(--muted)]">Apri un file modificabile per cercare al suo interno.</div>
+        )}
         {visibleError && (
           <div className="mx-1.5 rounded-lg border border-red-400/20 bg-red-400/10 px-2.5 py-2 text-xs text-[var(--danger)]">
             {visibleError}
           </div>
         )}
-        {!loading && !visibleError && searching && total === 0 && (
+        {!loading && !visibleError && !fileUnavailable && searching && total === 0 && (
           <div className="px-2 py-3 text-xs text-[var(--muted)]">Nessun risultato.</div>
         )}
 
@@ -289,7 +303,7 @@ export function SearchPanel({ workspace, active, tabs, version, focusRequest, di
                     </span>
                     <span className="min-w-0 flex-1 truncate font-mono text-xs leading-relaxed text-[var(--secondary)]">
                       {clipPreviewPrefix(match.prefix)}
-                      <span className={replaceOpen ? "search-match-removed" : "rounded bg-[var(--accent)]/25 px-0.5 text-[var(--accent)]"}>
+                      <span className={replaceOpen ? "search-match-removed" : "search-match"}>
                         {match.matched || "∅"}
                       </span>
                       {replaceOpen && <span className="search-match-added">{match.replacement ?? replacement}</span>}
@@ -348,7 +362,7 @@ function highlightMatch(text: string, query: string) {
   return (
     <>
       {text.slice(0, index)}
-      <span className="rounded bg-[var(--accent)]/25 px-0.5 text-[var(--accent)]">{text.slice(index, index + query.length)}</span>
+      <span className="search-match">{text.slice(index, index + query.length)}</span>
       {text.slice(index + query.length)}
     </>
   );
