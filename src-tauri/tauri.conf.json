@@ -22,6 +22,7 @@
         "visible": false,
         "resizable": true,
         "dragDropEnabled": false,
+        "browserAcceleratorKeys": false,
         "fullscreen": false,
         "theme": "Dark",
         "decorations": false,
