@@ -2,8 +2,8 @@ import { lintGutter, setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import { indentLess, indentMore } from "@codemirror/commands";
 import { hasNextSnippetField, hasPrevSnippetField, nextSnippetField, prevSnippetField } from "@codemirror/autocomplete";
 import { getIndentUnit, indentString, indentUnit } from "@codemirror/language";
-import { Compartment, EditorState, Prec, StateEffect, StateField, type Extension, type StateCommand } from "@codemirror/state";
-import { Decoration, EditorView, keymap, type DecorationSet } from "@codemirror/view";
+import { Compartment, EditorState, Prec, RangeSetBuilder, StateEffect, StateField, type Extension, type StateCommand } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, keymap, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { indentationMarkers } from "@replit/codemirror-indentation-markers";
 import { useEffect, useRef, useState } from "react";
@@ -13,7 +13,7 @@ import { detectIndentUnit, getLanguageDescription, languageName } from "../lib/l
 import { externalTextChange, externalTextTransaction } from "../lib/editorChanges";
 import { intelligenceExtension, installLanguageServer, navigateSymbol, syncIntelligence, type IntelligenceStatus, type NavigationKind, type NavigationTarget } from "../lib/intelligence";
 import { isTauri, onLspInstallProgress } from "../lib/tauri";
-import type { LspDiagnostic, LspPosition, RevealRequest, Tab } from "../types";
+import type { EditorSearch, LspDiagnostic, LspPosition, RevealRequest, Tab } from "../types";
 import { BrandMark } from "./BrandMark";
 import { BrandWordmark } from "./BrandWordmark";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -51,12 +51,53 @@ const navigationActions: { kind: NavigationKind; label: string; shortcut: string
   { kind: "implementation", label: "Vai all’implementazione", shortcut: "Ctrl F12" },
 ];
 
+const searchMatchMark = Decoration.mark({ class: "cm-searchMatch" });
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function searchHighlightExtension(search: EditorSearch | null): Extension {
+  if (!search?.query) return [];
+  const source = search.useRegex ? search.query : escapeRegExp(search.query);
+  const word = search.wholeWord ? `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])` : source;
+  let pattern: RegExp;
+  try {
+    pattern = new RegExp(word, search.caseSensitive ? "gu" : "giu");
+  } catch {
+    return [];
+  }
+  return ViewPlugin.fromClass(class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) { this.decorations = this.build(view); }
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.viewportChanged) this.decorations = this.build(update.view);
+    }
+    build(view: EditorView) {
+      const builder = new RangeSetBuilder<Decoration>();
+      const doc = view.state.doc;
+      const lastLine = doc.lineAt(view.viewport.to).number;
+      for (let number = doc.lineAt(view.viewport.from).number; number <= lastLine; number++) {
+        const line = doc.line(number);
+        pattern.lastIndex = 0;
+        for (let match = pattern.exec(line.text); match; match = pattern.exec(line.text)) {
+          if (!match[0]) {
+            pattern.lastIndex += 1;
+            continue;
+          }
+          const from = line.from + match.index;
+          builder.add(from, from + match[0].length, searchMatchMark);
+        }
+      }
+      return builder.finish();
+    }
+  }, { decorations: (plugin) => plugin.decorations });
+}
+
 type Props = {
   workspace: string;
   locked?: boolean;
   tab: Tab | null;
   diagnostics: LspDiagnostic[];
   reveal: RevealRequest | null;
+  search: EditorSearch | null;
   onChange: (path: string, content: string) => void;
   onSave: (path: string) => void;
   onNavigate: (target: NavigationTarget) => Promise<void>;
@@ -64,10 +105,13 @@ type Props = {
   onScroller?: (element: HTMLElement | null) => void;
 };
 
-export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSave, onNavigate, onFindInFile, onScroller, locked = false }: Props) {
+export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChange, onSave, onNavigate, onFindInFile, onScroller, locked = false }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const editabilityRef = useRef<Compartment | null>(null);
+  const searchCompartmentRef = useRef<Compartment | null>(null);
+  const searchRef = useRef(search);
+  searchRef.current = search;
   const editorContentRef = useRef<string | null>(null);
   const lastRevealRef = useRef(0);
   const onChangeRef = useRef(onChange);
@@ -240,7 +284,9 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSa
     const languageCompartment = new Compartment();
     const editability = new Compartment();
     const colorScheme = new Compartment();
+    const searchCompartment = new Compartment();
     editabilityRef.current = editability;
+    searchCompartmentRef.current = searchCompartment;
 
     const extensions: Extension[] = [
       basicSetup,
@@ -262,6 +308,7 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSa
       colorScheme.of(EditorView.darkTheme.of(document.documentElement.dataset.theme !== "light")),
       lintGutter(),
       symbolLinks,
+      searchCompartment.of(searchHighlightExtension(searchRef.current)),
       editability.of([EditorState.readOnly.of(Boolean(tab.external || locked)), EditorView.editable.of(!tab.external && !locked)]),
       tab.external ? [] : intelligenceExtension({ workspace, path: tab.path, onStatus: (value) => { if (!disposed) setStatus(value); } }),
       languageCompartment.of(language?.support ?? []),
@@ -371,9 +418,17 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, onChange, onSa
       view.destroy();
       viewRef.current = null;
       editabilityRef.current = null;
+      searchCompartmentRef.current = null;
       onScrollerRef.current?.(null);
     };
   }, [workspace, tab?.path, tab?.revision, tab?.external]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    const compartment = searchCompartmentRef.current;
+    if (!view || !compartment) return;
+    view.dispatch({ effects: compartment.reconfigure(searchHighlightExtension(search)) });
+  }, [search, tab?.path, tab?.revision]);
 
   useEffect(() => {
     const view = viewRef.current;

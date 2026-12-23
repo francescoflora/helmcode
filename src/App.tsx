@@ -38,7 +38,7 @@ import { applyDiskRefresh, sameGitStatus } from "./lib/workspaceRefresh";
 import { buildChangeMap, CHANGE_LABELS, gitNeedsAttention } from "./lib/gitStatus";
 import { applyAppWindowSize, applyStartWindowSize, closeWindow, onCloseRequested, scheduleAfterPaint, setWindowTitle, showWindow, useWindowMaximized, useWorkspaceWindowSize } from "./lib/window";
 import { APP_NAME } from "./lib/appinfo";
-import type { ActivityView, FileOperation, GitStatus, LspDiagnostic, ReplaceRequest, ReplaceResult, RevealRequest, SearchScope, Tab, TerminalTab, WorkspaceMode, WorkspaceMutation } from "./types";
+import type { ActivityView, EditorSearch, FileOperation, GitStatus, LspDiagnostic, ReplaceRequest, ReplaceResult, RevealRequest, SearchScope, Tab, TerminalTab, WorkspaceMode, WorkspaceMutation } from "./types";
 import { basename, makeTab } from "./types";
 
 const EMPTY_GIT: GitStatus = { isRepo: false, branch: "", changes: [], upstream: null, ahead: 0, behind: 0, merging: false, cherryPicking: false };
@@ -95,6 +95,7 @@ export default function App() {
   const [diagnostics, setDiagnostics] = useState<Record<string, LspDiagnostic[]>>({});
   const [buildDiagnostics, setBuildDiagnostics] = useState<BuildDiagnostic[]>([]);
   const [reveal, setReveal] = useState<RevealRequest | null>(null);
+  const [editorSearch, setEditorSearch] = useState<EditorSearch | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [mutatingFiles, setMutatingFiles] = useState(false);
   const fileMutationRef = useRef<string | null>(null);
@@ -131,7 +132,8 @@ export default function App() {
   const [explorerCreateRequest, setExplorerCreateRequest] = useState<{ id: number; kind: "file" | "folder" }>({ id: 0, kind: "file" });
   const [explorerCollapseRequest, setExplorerCollapseRequest] = useState(0);
   const [explorerReveal, setExplorerReveal] = useState<{ path: string; nonce: number } | null>(null);
-  const [searchFocus, setSearchFocus] = useState<{ nonce: number; replace: boolean; scope?: SearchScope }>({ nonce: 0, replace: false });
+  const [searchScope, setSearchScope] = useState<SearchScope>("project");
+  const [searchFocus, setSearchFocus] = useState<{ nonce: number; replace: boolean }>({ nonce: 0, replace: false });
   const [editorScroller, setEditorScroller] = useState<HTMLElement | null>(null);
   const [diffScroller, setDiffScroller] = useState<HTMLElement | null>(null);
   const maximized = useWindowMaximized();
@@ -292,6 +294,7 @@ export default function App() {
     setSession(null);
     setGit(EMPTY_GIT);
     setSyncMenuOpen(false);
+    setSearchScope("project");
   }, [workspace]);
 
   useEffect(() => {
@@ -885,7 +888,8 @@ export default function App() {
 
   const findInFile = useCallback(() => {
     showView("search");
-    setSearchFocus((current) => ({ nonce: current.nonce + 1, replace: false, scope: activeTab && !activeTab.external ? "file" : "project" }));
+    setSearchScope(activeTab && !activeTab.external ? "file" : "project");
+    setSearchFocus((current) => ({ nonce: current.nonce + 1, replace: false }));
   }, [activeTab, showView]);
 
   const toggleTerminal = useCallback(() => {
@@ -1196,7 +1200,8 @@ export default function App() {
         if (!workspace) { notify("Apri un progetto per usare le sezioni."); return; }
         const opened = toggleView(view);
         if (view === "search" && opened === "opened") {
-          setSearchFocus((current) => ({ nonce: current.nonce + 1, replace: false, scope: "project" }));
+          setSearchScope("project");
+          setSearchFocus((current) => ({ nonce: current.nonce + 1, replace: false }));
         }
       }
     };
@@ -1249,9 +1254,9 @@ export default function App() {
             <div className="ide-workspace" style={{ display: mode === "ide" ? "flex" : "none" }}>
               <ActivityBar active={activeView} collapsed={sidebarCollapsed} modifiedCount={git.changes.length} problemCount={errorCount + warningCount} onSelect={toggleView} terminalOpen={terminalOpen} onToggleTerminals={() => setTerminalOpen((current) => !current)} />
               <aside className="project-sidebar" style={{ width: sidebarWidth, display: sidebarCollapsed ? "none" : "flex" }} aria-label="Pannello del progetto">
-                <SidebarHeader view={activeView} onCreate={(kind) => setExplorerCreateRequest((current) => ({ id: current.id + 1, kind }))} onRefresh={refreshSidebar} onCollapseAll={() => setExplorerCollapseRequest((value) => value + 1)} />
+                <SidebarHeader view={activeView} searchScope={searchScope} canSearchFile={Boolean(activeTab && !activeTab.external)} searchFileName={activeTab?.name ?? null} onSearchScopeChange={setSearchScope} onCreate={(kind) => setExplorerCreateRequest((current) => ({ id: current.id + 1, kind }))} onRefresh={refreshSidebar} onCollapseAll={() => setExplorerCollapseRequest((value) => value + 1)} />
                 <div className="sidebar-content" hidden={activeView !== "explorer"}><FileExplorer createRequest={explorerCreateRequest} collapseRequest={explorerCollapseRequest} onCreated={refreshSidebar} workspace={workspace} version={explorerVersion} changes={changePaths} activePath={activeTab?.external ? null : activePath} openRequest={fileOpenRequest} visible={activeView === "explorer" && !sidebarCollapsed && mode === "ide" && !showProjects} onOpen={openExplorerFile} onMutate={mutateFiles} revealRequest={explorerReveal} /></div>
-                <div className="sidebar-content" hidden={activeView !== "search"}><SearchPanel workspace={workspace} active={activeView === "search" && !sidebarCollapsed && mode === "ide" && !showProjects} tabs={tabs} activeTab={activeTab} version={explorerVersion} focusRequest={searchFocus} disabled={mutatingFiles} onOpenAt={openAt} onReplace={replaceInProject} /></div>
+                <div className="sidebar-content" hidden={activeView !== "search"}><SearchPanel workspace={workspace} active={activeView === "search" && !sidebarCollapsed && mode === "ide" && !showProjects} tabs={tabs} activeTab={activeTab} version={explorerVersion} focusRequest={searchFocus} disabled={mutatingFiles} onOpenAt={openAt} onReplace={replaceInProject} onSearchChange={setEditorSearch} scope={searchScope} /></div>
                 <div className="sidebar-content" hidden={activeView !== "git"}><GitPanel workspace={workspace} status={git} activePath={activePath} onReveal={revealInExplorer} onDiff={openDiff} onRevert={revertFile} onRevertAll={revertAll} onRefresh={refreshSidebar} onBeforeMerge={canMerge} onNotify={notify} /></div>
                 <div className="sidebar-content" hidden={activeView !== "build"}><BuildPanel problemsRequest={problemsRequest} workspace={workspace} version={tasksVersion} diagnostics={diagnostics} onDiagnosticsChange={setBuildDiagnostics} onBeforeRun={saveBeforeBuild} onOpenAt={openAt} /></div>
               </aside>
@@ -1283,7 +1288,7 @@ export default function App() {
                 {!historyVisible && activeTab && !(showDiff && comparedPath) && <div className="file-breadcrumb"><span>{activeTab.path.split("/").slice(0, -1).join(" / ")}</span><span className="text-[var(--secondary)]">{activeTab.name}</span>{dirtyPaths.has(activeTab.path) && <button type="button" className="ml-auto text-[var(--accent)]" onClick={() => void saveTab(activeTab.path)}>Salva <kbd>Ctrl S</kbd></button>}</div>}
                 <div className={`editor-content ${showDiff && comparedPath ? "with-diff" : ""}`}>
                   <div className="editor-document" hidden={historyVisible}>
-                    <div className="editor-fill">{ideOpened && <Suspense fallback={<div className="panel-empty">Apertura editor…</div>}><EditorPane workspace={workspace} locked={mutatingFiles} tab={activeTab} diagnostics={activeDiagnostics} reveal={reveal} onChange={handleChange} onSave={(path) => void saveTab(path)} onNavigate={openSymbol} onFindInFile={findInFile} onScroller={setEditorScroller} /></Suspense>}</div>
+                    <div className="editor-fill">{ideOpened && <Suspense fallback={<div className="panel-empty">Apertura editor…</div>}><EditorPane workspace={workspace} locked={mutatingFiles} tab={activeTab} diagnostics={activeDiagnostics} reveal={reveal} search={editorSearch} onChange={handleChange} onSave={(path) => void saveTab(path)} onNavigate={openSymbol} onFindInFile={findInFile} onScroller={setEditorScroller} /></Suspense>}</div>
                   </div>
                   {showDiff && comparedPath && <section className="diff-document" aria-label="Differenze del file rispetto a Git (sola lettura)">
                     <div className="diff-header"><GitBranchIcon className="h-4 w-4" /><span>Differenze · HEAD</span><span className="diff-readonly">Sola lettura</span><button type="button" className="ml-auto icon-button" title="Chiudi differenze" aria-label="Chiudi differenze" onClick={() => { setDiffMode(false); setDiffPath(null); }}><XIcon className="h-3.5 w-3.5" /></button></div>

@@ -1,8 +1,12 @@
-import type { ActivityView } from "../types";
+import type { ActivityView, SearchScope } from "../types";
 import { CollapseAllIcon, FilePlusIcon, FolderPickerIcon, RefreshIcon } from "./Icons";
 
 type Props = {
   view: ActivityView;
+  searchScope: SearchScope;
+  canSearchFile: boolean;
+  searchFileName: string | null;
+  onSearchScopeChange: (scope: SearchScope) => void;
   onCreate: (kind: "file" | "folder") => void;
   onRefresh: () => void;
   onCollapseAll: () => void;
@@ -15,13 +19,19 @@ const labels: Record<ActivityView, string> = {
   build: "Build e problemi",
 };
 
-export function SidebarHeader({ view, onCreate, onRefresh, onCollapseAll }: Props) {
+export function SidebarHeader({ view, searchScope, canSearchFile, searchFileName, onSearchScopeChange, onCreate, onRefresh, onCollapseAll }: Props) {
   return (
     <div className="sidebar-header">
       <span>
         {labels[view]}
       </span>
       <div className="ml-auto flex items-center gap-1">
+        {view === "search" && (
+          <div className="search-scope" role="group" aria-label="Ambito di ricerca">
+            <button type="button" className={`search-scope-button ${searchScope === "file" ? "is-active" : ""}`} aria-pressed={searchScope === "file"} disabled={!canSearchFile} title={canSearchFile ? `Cerca in ${searchFileName}` : "Apri un file modificabile per cercare al suo interno"} onClick={() => onSearchScopeChange("file")}>File corrente</button>
+            <button type="button" className={`search-scope-button ${searchScope === "project" ? "is-active" : ""}`} aria-pressed={searchScope === "project"} onClick={() => onSearchScopeChange("project")}>Progetto</button>
+          </div>
+        )}
         {view === "explorer" && (
           <>
             <button type="button" className="icon-button" title="Nuovo file" aria-label="Nuovo file" onClick={() => onCreate("file")}><FilePlusIcon className="h-[18px] w-[18px]" /></button>

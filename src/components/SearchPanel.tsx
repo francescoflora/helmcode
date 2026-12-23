@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { api } from "../lib/tauri";
-import type { FileMatch, ReplaceRequest, ReplaceResult, SearchDocument, SearchMatch, SearchOptions, SearchScope, Tab } from "../types";
+import type { EditorSearch, FileMatch, ReplaceRequest, ReplaceResult, SearchDocument, SearchMatch, SearchOptions, SearchScope, Tab } from "../types";
 import { ChevronRightIcon, XIcon } from "./Icons";
 import { FileTypeIcon } from "./FileTypeIcon";
 
@@ -11,17 +11,18 @@ type Props = {
   tabs: Tab[];
   activeTab: Tab | null;
   version: number;
-  focusRequest: { nonce: number; replace: boolean; scope?: SearchScope };
+  focusRequest: { nonce: number; replace: boolean };
   disabled: boolean;
+  scope: SearchScope;
   onOpenAt: (path: string, line: number, column: number) => void;
   onReplace: (request: ReplaceRequest) => Promise<ReplaceResult>;
+  onSearchChange: (search: EditorSearch | null) => void;
 };
 
-export function SearchPanel({ workspace, active, tabs, activeTab, version, focusRequest, disabled, onOpenAt, onReplace }: Props) {
+export function SearchPanel({ workspace, active, tabs, activeTab, version, focusRequest, disabled, scope, onOpenAt, onReplace, onSearchChange }: Props) {
   const [query, setQuery] = useState("");
   const [replacement, setReplacement] = useState("");
   const [replaceOpen, setReplaceOpen] = useState(false);
-  const [scope, setScope] = useState<SearchScope>("project");
   const [options, setOptions] = useState<SearchOptions>({ caseSensitive: false, wholeWord: false, useRegex: false, preserveCase: false });
   const [refresh, setRefresh] = useState(0);
   const [replacing, setReplacing] = useState(false);
@@ -52,26 +53,31 @@ export function SearchPanel({ workspace, active, tabs, activeTab, version, focus
     return documentsRef.current = dirty.map((tab) => ({ path: tab.path, text: tab.content, savedText: tab.savedContent }));
   }, [tabs]);
   const previewReplacement = replaceOpen ? replacement : undefined;
-  const canSearchFile = Boolean(activeTab && !activeTab.external);
   const filePath = scope === "file" && activeTab && !activeTab.external ? activeTab.path : null;
   const fileUnavailable = scope === "file" && !filePath;
   const searchContext = useMemo(() => ({}), [query, workspace, options, documents, version, refresh, previewReplacement, scope, filePath]);
   const [completedSearch, setCompletedSearch] = useState<object | null>(null);
 
   useEffect(() => {
+    onSearchChange(query ? { query, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord, useRegex: options.useRegex } : null);
+  }, [query, options.caseSensitive, options.wholeWord, options.useRegex, onSearchChange]);
+
+  useEffect(() => {
     if (!focusRequest.nonce) return;
-    if (focusRequest.scope) setScope(focusRequest.scope);
     if (focusRequest.replace) setReplaceOpen(true);
     queryRef.current?.focus();
     queryRef.current?.select();
   }, [focusRequest]);
 
   useEffect(() => {
+    setMessage(null);
+  }, [scope]);
+
+  useEffect(() => {
     requestRef.current += 1;
     fileRequestRef.current += 1;
     setQuery("");
     setReplacement("");
-    setScope("project");
     setMessage(null);
     setCollapsedFiles(new Set());
     setResults([]);
@@ -192,10 +198,6 @@ export function SearchPanel({ workspace, active, tabs, activeTab, version, focus
           <ChevronRightIcon className={`h-4 w-4 ${replaceOpen ? "rotate-90" : ""}`} />
         </button>
         <div className="min-w-0 flex-1 space-y-1.5">
-        <div className="search-scope" role="group" aria-label="Ambito di ricerca">
-          <button type="button" className={`search-scope-button ${scope === "file" ? "is-active" : ""}`} aria-pressed={scope === "file"} disabled={!canSearchFile} title={canSearchFile ? `Cerca in ${activeTab?.name}` : "Apri un file modificabile per cercare al suo interno"} onClick={() => { setScope("file"); setMessage(null); }}>File corrente</button>
-          <button type="button" className={`search-scope-button ${scope === "project" ? "is-active" : ""}`} aria-pressed={scope === "project"} onClick={() => { setScope("project"); setMessage(null); }}>Progetto</button>
-        </div>
         <div className="search-field">
           <input
             ref={queryRef}
