@@ -48,6 +48,7 @@ export const api = {
   pickFolder: () => invoke<string | null>("pick_folder"),
   openWorkspace: (path: string) => invoke<string>("open_workspace", { path }),
   revealInExplorer: (path: string) => invoke<void>("reveal_in_explorer", { path }),
+  openTerminalLink: (target: string) => invoke<void>("open_terminal_link", { target }),
   createWorkspace: (parent: string, name: string, open = true) =>
     invoke<string>("create_workspace", { parent, name, open }),
   openNewWindow: (workspace: string | null) => invoke<void>("open_new_window", { workspace }),

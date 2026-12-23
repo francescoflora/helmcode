@@ -49,6 +49,7 @@ impl PtySession {
         command.cwd(workspace);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        command.env("FORCE_HYPERLINK", "1");
 
         let child = pair
             .slave
