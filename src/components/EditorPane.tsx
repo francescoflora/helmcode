@@ -113,6 +113,18 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
   const searchRef = useRef(search);
   searchRef.current = search;
   const editorContentRef = useRef<string | null>(null);
+  const lastPropContentRef = useRef<string | null>(null);
+  const dirtyFlushTimerRef = useRef<number | null>(null);
+  const dirtyPendingRef = useRef(false);
+  const lspSyncTimerRef = useRef<number | null>(null);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+  const tabPathRef = useRef<string | null>(tab?.path ?? null);
+  tabPathRef.current = tab?.path ?? null;
+  const tabExternalRef = useRef(Boolean(tab?.external));
+  tabExternalRef.current = Boolean(tab?.external);
   const lastRevealRef = useRef(0);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
@@ -217,18 +229,39 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
     });
   };
 
-  useEffect(() => {
-    if (!tab || tab.external || locked) return;
-    let disposed = false;
-    const timer = window.setTimeout(() => {
-      void syncIntelligence(workspace, tab.path, tab.content).then((result) => {
-        if (!disposed) setStatus(result);
+  const scheduleLspSync = (targetWorkspace: string, targetPath: string, getText: () => string) => {
+    if (lspSyncTimerRef.current !== null) {
+      window.clearTimeout(lspSyncTimerRef.current);
+      lspSyncTimerRef.current = null;
+    }
+    if (tabExternalRef.current || lockedRef.current) return;
+    lspSyncTimerRef.current = window.setTimeout(() => {
+      lspSyncTimerRef.current = null;
+      if (!mountedRef.current || lockedRef.current || workspaceRef.current !== targetWorkspace || tabPathRef.current !== targetPath) return;
+      void syncIntelligence(targetWorkspace, targetPath, getText()).then((result) => {
+        if (mountedRef.current && workspaceRef.current === targetWorkspace && tabPathRef.current === targetPath) setStatus(result);
       }).catch((error: unknown) => {
-        if (!disposed) setStatus({ language: languageName(tab.path), state: "error", message: String(error) });
+        if (mountedRef.current && workspaceRef.current === targetWorkspace && tabPathRef.current === targetPath) {
+          setStatus({ language: languageName(targetPath), state: "error", message: String(error) });
+        }
       });
     }, 250);
-    return () => { disposed = true; window.clearTimeout(timer); };
-  }, [workspace, tab?.path, tab?.content, tab?.revision, retry, locked]);
+  };
+
+  useEffect(() => {
+    if (!tab || tab.external || locked) return;
+    const targetPath = tab.path;
+    const targetWorkspace = workspace;
+    scheduleLspSync(targetWorkspace, targetPath, () =>
+      viewRef.current ? viewRef.current.state.doc.toString() : tab.content,
+    );
+    return () => {
+      if (lspSyncTimerRef.current !== null) {
+        window.clearTimeout(lspSyncTimerRef.current);
+        lspSyncTimerRef.current = null;
+      }
+    };
+  }, [workspace, tab?.path, tab?.revision, retry, locked]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -288,6 +321,20 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
     editabilityRef.current = editability;
     searchCompartmentRef.current = searchCompartment;
 
+    const flushPendingChange = (activeView: EditorView) => {
+      if (dirtyFlushTimerRef.current !== null) {
+        window.clearTimeout(dirtyFlushTimerRef.current);
+        dirtyFlushTimerRef.current = null;
+      }
+      if (!dirtyPendingRef.current) return;
+      dirtyPendingRef.current = false;
+      const content = activeView.state.doc.toString();
+      editorContentRef.current = content;
+      onChangeRef.current(tab.path, content);
+    };
+
+    let cleanNotified = tab.content !== tab.savedContent;
+
     const extensions: Extension[] = [
       basicSetup,
       indentUnit.of(detectIndentUnit(tab.content)),
@@ -319,13 +366,25 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
           ++navigationRequest.current;
-          setNavigationMessage("");
-          setTargets([]);
-          setMenu(null);
+          setNavigationMessage((current) => (current ? "" : current));
+          setTargets((current) => (current.length ? [] : current));
+          setMenu((current) => (current ? null : current));
           if (!update.transactions.some((transaction) => transaction.annotation(externalTextChange))) {
-            const content = update.state.doc.toString();
-            editorContentRef.current = content;
-            onChangeRef.current(tab.path, content);
+            dirtyPendingRef.current = true;
+            if (!cleanNotified) {
+              // First edit after clean flushes immediately so dirty indicators update at once.
+              cleanNotified = true;
+              flushPendingChange(update.view);
+            } else {
+              if (dirtyFlushTimerRef.current !== null) window.clearTimeout(dirtyFlushTimerRef.current);
+              dirtyFlushTimerRef.current = window.setTimeout(() => {
+                dirtyFlushTimerRef.current = null;
+                if (!disposed && viewRef.current === update.view) flushPendingChange(update.view);
+              }, 120);
+            }
+            if (!tab.external && !lockedRef.current) {
+              scheduleLspSync(workspace, tab.path, () => update.view.state.doc.toString());
+            }
           }
         }
       }),
@@ -340,7 +399,9 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
         {
           key: "Mod-s",
           preventDefault: true,
-          run: () => {
+          run: (view) => {
+            flushPendingChange(view);
+            cleanNotified = false;
             onSaveRef.current(tab.path);
             return true;
           },
@@ -370,7 +431,10 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
         },
         mouseleave(_event, view) { view.dispatch({ effects: symbolHover.of(null) }); },
         keyup(event, view) { if (!event.ctrlKey && !event.metaKey) view.dispatch({ effects: symbolHover.of(null) }); },
-        blur(_event, view) { view.dispatch({ effects: symbolHover.of(null) }); },
+        blur(_event, view) {
+          flushPendingChange(view);
+          view.dispatch({ effects: symbolHover.of(null) });
+        },
         contextmenu(event, view) {
           if (tab.external) return false;
           const offset = view.posAtCoords({ x: event.clientX, y: event.clientY });
@@ -391,12 +455,17 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
     const view = new EditorView({ state, parent: host });
     viewRef.current = view;
     editorContentRef.current = tab.content;
+    lastPropContentRef.current = tab.content;
+    const flushOnHide = () => { if (document.hidden) flushPendingChange(view); };
+    const flushOnWindowBlur = () => flushPendingChange(view);
     const updateTheme = () => {
       if (disposed) return;
       view.dispatch({ effects: colorScheme.reconfigure(EditorView.darkTheme.of(document.documentElement.dataset.theme !== "light")) });
       view.requestMeasure();
     };
     window.addEventListener("helmcode-theme-changed", updateTheme);
+    window.addEventListener("blur", flushOnWindowBlur, true);
+    document.addEventListener("visibilitychange", flushOnHide, true);
     onScrollerRef.current?.(view.scrollDOM);
     host.dataset.language = language?.support ? language.name : "Testo semplice";
 
@@ -413,8 +482,11 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
 
     return () => {
       disposed = true;
+      flushPendingChange(view);
       ++navigationRequest.current;
       window.removeEventListener("helmcode-theme-changed", updateTheme);
+      window.removeEventListener("blur", flushOnWindowBlur, true);
+      document.removeEventListener("visibilitychange", flushOnHide, true);
       view.destroy();
       viewRef.current = null;
       editabilityRef.current = null;
@@ -432,11 +504,22 @@ export function EditorPane({ workspace, tab, diagnostics, reveal, search, onChan
 
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || !tab || editorContentRef.current === tab.content) return;
+    if (!view || !tab) return;
+    if (lastPropContentRef.current === tab.content) return;
+    lastPropContentRef.current = tab.content;
+    if (editorContentRef.current === tab.content) return;
+    dirtyPendingRef.current = false;
+    if (dirtyFlushTimerRef.current !== null) {
+      window.clearTimeout(dirtyFlushTimerRef.current);
+      dirtyFlushTimerRef.current = null;
+    }
     const transaction = externalTextTransaction(view.state.doc, tab.content);
     if (transaction) view.dispatch(transaction);
     editorContentRef.current = tab.content;
-  }, [tab?.content, tab?.path, tab?.revision]);
+    if (!tab.external && !lockedRef.current) {
+      scheduleLspSync(workspace, tab.path, () => view.state.doc.toString());
+    }
+  }, [tab?.content, tab?.path, tab?.revision, workspace]);
 
   useEffect(() => {
     const view = viewRef.current;

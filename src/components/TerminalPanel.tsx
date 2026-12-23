@@ -20,6 +20,8 @@ export function TerminalPanel({ open, active, createRequest, focusRequest, onHid
   const cancelRename = useRef(false);
   const panel = useRef<HTMLElement>(null);
   const resizeStart = useRef<{ y: number; height: number; max: number } | null>(null);
+  const liveHeightRef = useRef(height);
+  liveHeightRef.current = height;
   const selected = sessions.items.find((item) => item.id === sessions.selected);
 
   const create = useCallback(() => {
@@ -37,7 +39,6 @@ export function TerminalPanel({ open, active, createRequest, focusRequest, onHid
       create();
     }
   }, [open, createRequest, create]);
-  useEffect(() => writeStored("helmcode.terminals.height", height), [height]);
   useEffect(() => { if (!open) setMaximized(false); }, [open]);
   useEffect(() => {
     if (!open || !active || !focusRequest) return;
@@ -81,13 +82,35 @@ export function TerminalPanel({ open, active, createRequest, focusRequest, onHid
     event.preventDefault();
   };
 
+  const commitResize = () => {
+    if (!resizeStart.current) return;
+    resizeStart.current = null;
+    const next = liveHeightRef.current;
+    setHeight(next);
+    writeStored("helmcode.terminals.height", next);
+  };
+
   return (
     <section ref={panel} className={`terminal-panel ${maximized ? "is-maximized" : ""}`} hidden={!open} style={maximized ? undefined : { height }} aria-label="Terminali del progetto">
       <div className="terminal-resizer" role="separator" aria-label="Ridimensiona terminali" aria-orientation="horizontal" tabIndex={0}
         onPointerDown={beginResize}
-        onPointerMove={(event) => { const start = resizeStart.current; if (start) setHeight(Math.min(start.max, Math.max(160, start.height + start.y - event.clientY))); }}
-        onPointerUp={() => { resizeStart.current = null; }} onPointerCancel={() => { resizeStart.current = null; }} onLostPointerCapture={() => { resizeStart.current = null; }}
-        onKeyDown={(event) => { if (event.key === "ArrowUp" || event.key === "ArrowDown") { event.preventDefault(); const max = Math.max(160, (panel.current?.parentElement?.clientHeight ?? 700) - 180); setHeight((current) => Math.min(max, Math.max(160, current + (event.key === "ArrowUp" ? 24 : -24)))); } }} />
+        onPointerMove={(event) => {
+          const start = resizeStart.current;
+          if (!start) return;
+          const next = Math.min(start.max, Math.max(160, Math.round(start.height + start.y - event.clientY)));
+          liveHeightRef.current = next;
+          if (panel.current && !maximized) panel.current.style.height = `${next}px`;
+        }}
+        onPointerUp={commitResize} onPointerCancel={commitResize} onLostPointerCapture={commitResize}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+          event.preventDefault();
+          const max = Math.max(160, (panel.current?.parentElement?.clientHeight ?? 700) - 180);
+          const next = Math.min(max, Math.max(160, liveHeightRef.current + (event.key === "ArrowUp" ? 24 : -24)));
+          liveHeightRef.current = next;
+          setHeight(next);
+          writeStored("helmcode.terminals.height", next);
+        }} />
       <header className="terminal-toolbar">
         <span className="terminal-heading">Terminale</span>
         <div className="terminal-tabs scroll-area" role="tablist" aria-label="Sessioni terminale">

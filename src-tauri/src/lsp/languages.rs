@@ -1,6 +1,9 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -43,30 +46,74 @@ fn empty_object() -> Value {
     json!({})
 }
 
+type ConfigStamp = (Option<SystemTime>, u64);
+
+struct CachedConfig {
+    stamp: ConfigStamp,
+    config: Arc<Config>,
+}
+
+fn config_cache() -> &'static Mutex<HashMap<PathBuf, CachedConfig>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedConfig>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_workspace_config(config_path: &Path) -> Result<Option<Arc<Config>>> {
+    let metadata = match std::fs::metadata(config_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut cache) = config_cache().lock() {
+                cache.remove(config_path);
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(error).context("Impossibile leggere .helmcode/languages.json"),
+    };
+    let stamp = (metadata.modified().ok(), metadata.len());
+    if let Ok(cache) = config_cache().lock() {
+        if let Some(entry) = cache.get(config_path) {
+            if entry.stamp == stamp {
+                return Ok(Some(Arc::clone(&entry.config)));
+            }
+        }
+    }
+    let text = std::fs::read_to_string(config_path)
+        .context("Impossibile leggere .helmcode/languages.json")?;
+    let config: Arc<Config> = Arc::new(serde_json::from_str(&text).with_context(|| {
+        format!("Configurazione LSP non valida: {}", config_path.display())
+    })?);
+    if let Ok(mut cache) = config_cache().lock() {
+        if cache.len() >= 16 && !cache.contains_key(config_path) {
+            cache.clear();
+        }
+        cache.insert(
+            config_path.to_path_buf(),
+            CachedConfig {
+                stamp,
+                config: Arc::clone(&config),
+            },
+        );
+    }
+    Ok(Some(config))
+}
+
 /// A workspace override may add any stdio LSP server or replace a default.
 /// The first matching custom entry wins; no tools are installed implicitly.
 pub(crate) fn language_for(workspace: &Path, path: &Path) -> Result<Option<Language>> {
     let config_path = workspace.join(".helmcode/languages.json");
-    match std::fs::read_to_string(&config_path) {
-        Ok(text) => {
-            let config: Config = serde_json::from_str(&text).with_context(|| {
-                format!("Configurazione LSP non valida: {}", config_path.display())
-            })?;
-            if let Some(language) = configured_language(workspace, path, config)? {
-                return Ok(Some(language));
-            }
+    if let Some(config) = load_workspace_config(&config_path)? {
+        if let Some(language) = configured_language(workspace, path, &config)? {
+            return Ok(Some(language));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Impossibile leggere .helmcode/languages.json"),
     }
     Ok(default_language(workspace, path))
 }
 
-fn configured_language(workspace: &Path, path: &Path, config: Config) -> Result<Option<Language>> {
+fn configured_language(workspace: &Path, path: &Path, config: &Config) -> Result<Option<Language>> {
     let filename = path.file_name().unwrap_or_default().to_string_lossy();
     let extension = path.extension().unwrap_or_default().to_string_lossy();
     let mut matched = None;
-    for (index, server) in config.servers.into_iter().enumerate() {
+    for (index, server) in config.servers.iter().enumerate() {
         if server.language_id.trim().is_empty() || server.command.trim().is_empty() {
             bail!(
                 "Ogni server in .helmcode/languages.json richiede languageId e command non vuoti"
@@ -95,15 +142,15 @@ fn configured_language(workspace: &Path, path: &Path, config: Config) -> Result<
             .iter()
             .any(|value| value.eq_ignore_ascii_case(&filename));
         if matched.is_none() && matches {
-            let expand =
-                |value: String| value.replace("${workspaceFolder}", &workspace.to_string_lossy());
+            let workspace_str = workspace.to_string_lossy();
+            let expand = |value: &str| value.replace("${workspaceFolder}", &workspace_str);
             matched = Some(Language {
                 key: format!("custom:{index}:{}", server.language_id),
-                language_id: server.language_id,
-                command: expand(server.command),
-                args: server.args.into_iter().map(expand).collect(),
-                initialization_options: server.initialization_options,
-                settings: server.settings,
+                language_id: server.language_id.clone(),
+                command: expand(&server.command),
+                args: server.args.iter().map(|arg| expand(arg)).collect(),
+                initialization_options: server.initialization_options.clone(),
+                settings: server.settings.clone(),
             });
         }
     }
@@ -290,7 +337,7 @@ mod tests {
         let language = configured_language(
             Path::new("/project with spaces"),
             Path::new("Main.java"),
-            config,
+            &config,
         )
         .unwrap()
         .unwrap();
@@ -303,7 +350,7 @@ mod tests {
         ]}))
         .unwrap();
         assert_eq!(
-            configured_language(Path::new("/project"), Path::new("Specialfile"), config)
+            configured_language(Path::new("/project"), Path::new("Specialfile"), &config)
                 .unwrap()
                 .unwrap()
                 .language_id,
@@ -323,9 +370,9 @@ mod tests {
             json!({"languageId":"java","command":"jdtls"}),
             json!({"languageId":"java","extensions":[""],"command":"jdtls"}),
         ] {
-            let config = serde_json::from_value(json!({"servers":[server]})).unwrap();
+            let config: Config = serde_json::from_value(json!({"servers":[server]})).unwrap();
             assert!(
-                configured_language(Path::new("/project"), Path::new("Main.java"), config).is_err()
+                configured_language(Path::new("/project"), Path::new("Main.java"), &config).is_err()
             );
         }
     }

@@ -5,7 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import { memo, useEffect, useRef, useState } from "react";
 
 import { openTerminalLink } from "../lib/opener";
-import { onSessionData, onSessionExit } from "../lib/ptyEvents";
+import { decodePtyData, onSessionData, onSessionExit } from "../lib/ptyEvents";
 import { api } from "../lib/tauri";
 import { createTerminalLinkHandler, createTerminalLinkProvider } from "../lib/terminalLinks";
 import { createTerminalTransport } from "../lib/terminalTransport";
@@ -183,19 +183,25 @@ export const TerminalSession = memo(function TerminalSession({ tab, active, onEx
     setLoading(waitingForOutput);
 
     // ConPTY sends setup/ANSI sequences before the agent draws any interface.
-    // Wait for parsed, visible content rather than the creation of the process.
-    const readySubscription = term.onWriteParsed(() => {
-      if (disposed || !waitingForOutput) return;
-      const buffer = term.buffer.active;
-      for (let row = 0; row < term.rows; row++) {
-        if (buffer.getLine(buffer.baseY + row)?.translateToString(true).trim()) {
-          waitingForOutput = false;
-          setLoading(false);
-          if (activeRef.current) term.focus();
-          break;
+    // Wait for parsed, visible content rather than the creation of the process,
+    // and dispose the listener immediately once ready.
+    let readySubscription: { dispose(): void } | null = null;
+    if (waitingForOutput) {
+      readySubscription = term.onWriteParsed(() => {
+        if (disposed || !waitingForOutput) return;
+        const buffer = term.buffer.active;
+        for (let row = 0; row < term.rows; row++) {
+          if (buffer.getLine(buffer.baseY + row)?.translateToString(true).trim()) {
+            waitingForOutput = false;
+            readySubscription?.dispose();
+            readySubscription = null;
+            setLoading(false);
+            if (activeRef.current) term.focus();
+            break;
+          }
         }
-      }
-    });
+      });
+    }
 
     const applySize = (focus: boolean) => {
       if (disposed) return false;
@@ -264,7 +270,7 @@ export const TerminalSession = memo(function TerminalSession({ tab, active, onEx
       try {
         const dataListener = await onSessionData(tab.id, (payload) => {
           if (disposed || exited) return;
-          term.write(new Uint8Array(payload.data));
+          term.write(decodePtyData(payload.data));
         });
         if (disposed) { dataListener(); return; }
         unlisteners.push(dataListener);
@@ -336,7 +342,8 @@ export const TerminalSession = memo(function TerminalSession({ tab, active, onEx
       timers.forEach((timer) => window.clearTimeout(timer));
       releaseEvents();
       dataSubscription.dispose();
-      readySubscription.dispose();
+      readySubscription?.dispose();
+      readySubscription = null;
       scrollSubscription.dispose();
       linkProviderSubscription.dispose();
       observer.disconnect();

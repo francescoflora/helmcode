@@ -30,25 +30,35 @@ pub async fn pick_folder(app: AppHandle) -> CommandResult<Option<String>> {
 
 #[tauri::command]
 pub async fn open_workspace(app: AppHandle, path: String) -> CommandResult<String> {
-    let canonical = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
-    if !canonical.is_dir() {
-        return Err("la cartella selezionata non esiste".to_string());
-    }
-    apply_workspace(&app, canonical.clone())?;
-    Ok(canonical.display().to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
+        if !canonical.is_dir() {
+            return Err("la cartella selezionata non esiste".to_string());
+        }
+        apply_workspace(&app, canonical.clone())?;
+        Ok(canonical.display().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn reveal_in_explorer(app: AppHandle, path: String) -> CommandResult<()> {
-    let canonical = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
-    let opener = tauri_plugin_opener::OpenerExt::opener(&app);
-    if canonical.is_dir() {
-        opener
-            .open_path(canonical.display().to_string(), None::<String>)
-            .map_err(|error| error.to_string())
-    } else {
-        opener.reveal_item_in_dir(canonical).map_err(|error| error.to_string())
-    }
+pub async fn reveal_in_explorer(app: AppHandle, path: String) -> CommandResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
+        let opener = tauri_plugin_opener::OpenerExt::opener(&app);
+        if canonical.is_dir() {
+            opener
+                .open_path(canonical.display().to_string(), None::<String>)
+                .map_err(|error| error.to_string())
+        } else {
+            opener
+                .reveal_item_in_dir(canonical)
+                .map_err(|error| error.to_string())
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,20 +258,24 @@ pub async fn create_workspace(
     open: bool,
 ) -> CommandResult<String> {
     let name = validate_project_name(&name)?;
-    let parent = dunce::canonicalize(&parent).map_err(|error| error.to_string())?;
-    if !parent.is_dir() {
-        return Err("la cartella padre non esiste".to_string());
-    }
-    let path = parent.join(name);
-    if path.exists() {
-        return Err("esiste già una cartella con questo nome".to_string());
-    }
-    std::fs::create_dir(&path).map_err(|error| error.to_string())?;
-    let canonical = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
-    if open {
-        apply_workspace(&app, canonical.clone())?;
-    }
-    Ok(canonical.display().to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = dunce::canonicalize(&parent).map_err(|error| error.to_string())?;
+        if !parent.is_dir() {
+            return Err("la cartella padre non esiste".to_string());
+        }
+        let path = parent.join(name);
+        if path.exists() {
+            return Err("esiste già una cartella con questo nome".to_string());
+        }
+        std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+        let canonical = dunce::canonicalize(&path).map_err(|error| error.to_string())?;
+        if open {
+            apply_workspace(&app, canonical.clone())?;
+        }
+        Ok(canonical.display().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -399,6 +413,31 @@ pub async fn pty_create(
     let workspace = app.state::<AppState>().workspace_root();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        {
+            let manager = state
+                .pty
+                .lock()
+                .map_err(|_| "terminali non disponibili".to_string())?;
+            if manager.contains(&id) {
+                return Err(format!("terminale già esistente: {id}"));
+            }
+            if state.workspace_root() != workspace {
+                return Err("Il progetto è cambiato: riprova".into());
+            }
+        }
+        // Spawn PowerShell/ConPTY outside the global PtyManager lock so other
+        // open terminals never stall while a new session starts.
+        let session = std::sync::Arc::new(
+            crate::pty::session::PtySession::start(
+                &app,
+                &id,
+                &workspace,
+                rows,
+                cols,
+                agent.as_deref(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
         let mut manager = state
             .pty
             .lock()
@@ -406,22 +445,29 @@ pub async fn pty_create(
         if state.workspace_root() != workspace {
             return Err("Il progetto è cambiato: riprova".into());
         }
-        manager
-            .create(&app, &id, &workspace, rows, cols, agent.as_deref())
-            .map_err(|error| error.to_string())
-    }).await.map_err(|error| error.to_string())?
+        manager.insert(id, session).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn pty_write(app: AppHandle, id: String, data: String) -> CommandResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut manager = state
-            .pty
-            .lock()
-            .map_err(|_| "terminali non disponibili".to_string())?;
-        manager.write(&id, &data).map_err(|error| error.to_string())
-    }).await.map_err(|error| error.to_string())?
+        let session = {
+            let manager = state
+                .pty
+                .lock()
+                .map_err(|_| "terminali non disponibili".to_string())?;
+            manager
+                .get(&id)
+                .ok_or_else(|| format!("terminale non trovato: {id}"))?
+        };
+        session.write(&data).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -433,40 +479,48 @@ pub async fn pty_resize(
 ) -> CommandResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut manager = state
-            .pty
-            .lock()
-            .map_err(|_| "terminali non disponibili".to_string())?;
-        manager
-            .resize(&id, rows, cols)
-            .map_err(|error| error.to_string())
-    }).await.map_err(|error| error.to_string())?
+        let session = {
+            let manager = state
+                .pty
+                .lock()
+                .map_err(|_| "terminali non disponibili".to_string())?;
+            manager
+                .get(&id)
+                .ok_or_else(|| format!("terminale non trovato: {id}"))?
+        };
+        session.resize(rows, cols).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn pty_snapshot(app: AppHandle, id: String) -> CommandResult<Vec<u8>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        Ok(state
-            .pty
-            .lock()
-            .ok()
-            .map(|manager| manager.snapshot(&id))
-            .unwrap_or_default())
-    }).await.map_err(|error| error.to_string())?
+        let session = state.pty.lock().ok().and_then(|manager| manager.get(&id));
+        Ok(session.map(|s| s.snapshot()).unwrap_or_default())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn pty_close(app: AppHandle, id: String) -> CommandResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut manager = state
-            .pty
-            .lock()
-            .map_err(|_| "terminali non disponibili".to_string())?;
-        manager.close(&id);
+        let removed = {
+            let mut manager = state
+                .pty
+                .lock()
+                .map_err(|_| "terminali non disponibili".to_string())?;
+            manager.close(&id)
+        };
+        drop(removed);
         Ok(())
-    }).await.map_err(|error| error.to_string())?
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -593,8 +647,11 @@ pub async fn search_files(state: State<'_, AppState>, query: String) -> CommandR
 }
 
 #[tauri::command]
-pub fn workspace_tasks(state: State<'_, AppState>) -> WorkspaceTasks {
-    tasks::detect(&state.workspace_root())
+pub async fn workspace_tasks(state: State<'_, AppState>) -> CommandResult<WorkspaceTasks> {
+    let workspace = state.workspace_root();
+    tauri::async_runtime::spawn_blocking(move || tasks::detect(&workspace))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -759,13 +816,14 @@ fn apply_workspace(app: &AppHandle, workspace: PathBuf) -> CommandResult<()> {
             .map_err(|_| "LSP non disponibile".to_string())?;
         *lsp = LspManager::new();
     }
-    {
+    let removed_ptys = {
         let mut pty = state
             .pty
             .lock()
             .map_err(|_| "terminali non disponibili".to_string())?;
-        pty.close_all();
-    }
+        pty.close_all()
+    };
+    drop(removed_ptys);
     if let Err(error) = restart_watcher(app, &state, &workspace) {
         eprintln!("watcher non avviato: {error}");
     }

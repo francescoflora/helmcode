@@ -16,6 +16,45 @@ export const GRAPH_COLORS = [
 ];
 
 export const LANE_WIDTH = 18;
+export const GIT_HISTORY_ROW_HEIGHT = 31;
+
+export type HistoryViewport = {
+  start: number;
+  end: number;
+  topSpacer: number;
+  bottomSpacer: number;
+};
+
+/** Compute the visible slice of commits while accounting for an optional expanded files block. */
+export function gitHistoryViewport(
+  totalRows: number,
+  scrollTop: number,
+  viewportHeight: number,
+  expandedIndex = -1,
+  expandedHeight = 0,
+  rowHeight = GIT_HISTORY_ROW_HEIGHT,
+  overscan = 15,
+): HistoryViewport {
+  if (totalRows <= 0) return { start: 0, end: 0, topSpacer: 0, bottomSpacer: 0 };
+  const safeTop = Math.max(0, scrollTop);
+  const safeHeight = Math.max(rowHeight, viewportHeight);
+  const hasExpanded = expandedIndex >= 0 && expandedIndex < totalRows && expandedHeight > 0;
+  const expandedTop = (expandedIndex + 1) * rowHeight;
+
+  const rowAtOffset = (y: number): number => {
+    if (!hasExpanded || y < expandedTop) return Math.floor(y / rowHeight);
+    if (y < expandedTop + expandedHeight) return expandedIndex;
+    return Math.floor((y - expandedHeight) / rowHeight);
+  };
+
+  const firstVisible = Math.min(totalRows - 1, Math.max(0, rowAtOffset(safeTop)));
+  const lastVisible = Math.min(totalRows - 1, Math.max(firstVisible, rowAtOffset(safeTop + safeHeight)));
+  const start = Math.max(0, firstVisible - overscan);
+  const end = Math.min(totalRows, lastVisible + 1 + overscan);
+  const topSpacer = start * rowHeight + (hasExpanded && expandedIndex < start ? expandedHeight : 0);
+  const bottomSpacer = (totalRows - end) * rowHeight + (hasExpanded && expandedIndex >= end ? expandedHeight : 0);
+  return { start, end, topSpacer, bottomSpacer };
+}
 
 export const laneColor = (lane: number) => GRAPH_COLORS[lane % GRAPH_COLORS.length];
 

@@ -73,7 +73,12 @@ pub fn search_files(root: &Path, query: &str, limit: usize) -> Result<Vec<FileMa
                     .unwrap_or(&entry.path())
                     .to_string_lossy()
                     .replace('\\', "/");
-                if relative.to_lowercase().contains(&needle) {
+                let matched = if needle.is_ascii() && relative.is_ascii() {
+                    SearchQuery::find_ascii_ignore_case(relative.as_bytes(), needle.as_bytes()).is_some()
+                } else {
+                    relative.to_lowercase().contains(&needle)
+                };
+                if matched {
                     results.push(FileMatch { path: relative });
                 }
             }
@@ -117,6 +122,42 @@ impl<'a> SearchQuery<'a> {
         }
     }
 
+    pub(crate) fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        let len = needle.len();
+        if len == 0 || len > haystack.len() {
+            return None;
+        }
+        let first = needle[0];
+        let last_idx = len - 1;
+        let last = needle[last_idx];
+        let limit = haystack.len() - len;
+        let first_is_alpha = first.is_ascii_alphabetic();
+        let first_lo = first | 0x20;
+        let mut i = 0;
+        if first_is_alpha {
+            while i <= limit {
+                if (haystack[i] | 0x20) == first_lo
+                    && haystack[i + last_idx].eq_ignore_ascii_case(&last)
+                    && haystack[i..i + len].eq_ignore_ascii_case(needle)
+                {
+                    return Some(i);
+                }
+                i += 1;
+            }
+        } else {
+            while i <= limit {
+                if haystack[i] == first
+                    && haystack[i + last_idx].eq_ignore_ascii_case(&last)
+                    && haystack[i..i + len].eq_ignore_ascii_case(needle)
+                {
+                    return Some(i);
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
     // This single-match entry point is also extracted by the standalone benchmark.
     #[cfg_attr(not(test), allow(dead_code))]
     fn find_match(&self, line: &str) -> Option<(usize, usize)> {
@@ -129,8 +170,7 @@ impl<'a> SearchQuery<'a> {
         // Non-ASCII text still uses per-character Unicode folding so expansions
         // such as I-with-dot keep their original character boundaries.
         if self.text.is_ascii() && line.is_ascii() {
-            return line.as_bytes().windows(self.text.len())
-                .position(|candidate| candidate.eq_ignore_ascii_case(self.text.as_bytes()))
+            return Self::find_ascii_ignore_case(line.as_bytes(), self.text.as_bytes())
                 .map(|start| (start, self.char_count));
         }
         let haystack: Vec<char> = line.chars().collect();

@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { autoFitGitColumns, DESCRIPTION_MIN_WIDTH, GIT_COLUMN_BOUNDS, resizeColumnWidth } from "../lib/gitColumns";
-import { graphColumnWidth, LANE_WIDTH, layoutCommitGraph, laneColor, type GraphRow } from "../lib/gitGraph";
+import { GIT_HISTORY_ROW_HEIGHT, gitHistoryViewport, graphColumnWidth, LANE_WIDTH, layoutCommitGraph, laneColor, type GraphRow } from "../lib/gitGraph";
 import { api } from "../lib/tauri";
 import type { GitCommitFile, GitLog } from "../types";
 import { CommitDiff } from "./CommitDiff";
@@ -10,6 +10,7 @@ import { CloudIcon, CopyIcon, GitBranchIcon, RefreshIcon, TagIcon, TargetIcon } 
 const PAGE_SIZE = 300;
 const MAX_COMMITS = 2000;
 const ROW_HEIGHT = 30;
+const HEADER_HEIGHT = 30;
 const laneStroke = (lane: number) => `var(--git-lane-${lane % 12}, ${laneColor(lane)})`;
 type Props = {
   workspace: string;
@@ -26,7 +27,7 @@ type RefKind = "head" | "local" | "remote" | "tag";
 type CommitMenu = { hash: string; shortHash: string; x: number; y: number };
 type ColumnHandle = "graph" | "description" | "date" | "author" | "hash";
 type CustomWidths = { graph?: number; description?: number; date?: number; author?: number; hash?: number };
-type DragState = { handle: ColumnHandle; startX: number; startWidth: number };
+type DragState = { handle: ColumnHandle; startX: number; startWidth: number; currentWidth: number; pinnedDescription?: number };
 
 const SANS_FONT = '11px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
 const MONO_FONT = '11px "Cascadia Code", "Consolas", ui-monospace, monospace';
@@ -43,11 +44,6 @@ function measureText(text: string, mono = false): number {
 
 const shortDate = new Intl.DateTimeFormat("it-IT", { dateStyle: "medium", timeStyle: "short" });
 const longDate = new Intl.DateTimeFormat("it-IT", { dateStyle: "full", timeStyle: "long" });
-
-function dateLabel(value: string, full = false): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : (full ? longDate : shortDate).format(date);
-}
 
 function refLabel(value: string, remotes: string[]): { label: string; kind: RefKind } {
   if (value.startsWith("HEAD -> ")) return { label: value.slice(8), kind: "head" };
@@ -71,16 +67,21 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [expandedHeight, setExpandedHeight] = useState(0);
   const [files, setFiles] = useState<GitCommitFile[] | null>(null);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
   const [selected, setSelected] = useState<SelectedFile | null>(null);
   const [menu, setMenu] = useState<CommitMenu | null>(null);
   const [customWidths, setCustomWidths] = useState<CustomWidths>(() => sessionWidths);
+  const [viewport, setViewport] = useState({ scrollTop: 0, height: 600 });
   const filesRequest = useRef(0);
   const logRequest = useRef(0);
   const drag = useRef<DragState | null>(null);
   const descriptionRef = useRef<HTMLSpanElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const tableRef = useRef<HTMLDivElement | null>(null);
+  const expandedPanelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     sessionWidths = customWidths;
@@ -118,17 +119,34 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
   }, [menu]);
 
   const layout = useMemo(() => layoutCommitGraph(log?.commits ?? []), [log]);
+  // Format commit dates once per log load instead of calling Intl.DateTimeFormat per row on every render.
+  const formattedDates = useMemo(() => {
+    const shortLabels: string[] = new Array(layout.rows.length);
+    const longLabels: string[] = new Array(layout.rows.length);
+    for (let index = 0; index < layout.rows.length; index++) {
+      const value = layout.rows[index].commit.date;
+      const parsed = new Date(value);
+      if (Number.isNaN(parsed.getTime())) {
+        shortLabels[index] = value;
+        longLabels[index] = value;
+      } else {
+        shortLabels[index] = shortDate.format(parsed);
+        longLabels[index] = longDate.format(parsed);
+      }
+    }
+    return { short: shortLabels, long: longLabels };
+  }, [layout]);
   const autoWidths = useMemo(() => autoFitGitColumns(
     layout.rows.map((row) => row.commit),
-    layout.rows.map((row) => dateLabel(row.commit.date)),
+    formattedDates.short,
     measureText,
-  ), [layout]);
+  ), [layout, formattedDates]);
   const autoGraphWidth = graphColumnWidth(layout.lanes);
   const graphWidth = Math.max(autoGraphWidth, customWidths.graph ?? 0);
   const dateWidth = customWidths.date ?? autoWidths.date;
   const authorWidth = customWidths.author ?? autoWidths.author;
   const hashWidth = customWidths.hash ?? autoWidths.hash;
-  const tableStyle = {
+  const tableStyle = useMemo(() => ({
     "--git-graph-width": `${graphWidth}px`,
     "--git-description-min": `${DESCRIPTION_MIN_WIDTH}px`,
     "--git-description-width": `${customWidths.description ?? DESCRIPTION_MIN_WIDTH}px`,
@@ -136,8 +154,56 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
     "--git-date-width": `${dateWidth}px`,
     "--git-author-width": `${authorWidth}px`,
     "--git-hash-width": `${hashWidth}px`,
-  } as CSSProperties;
+  } as CSSProperties), [graphWidth, customWidths.description, dateWidth, authorWidth, hashWidth]);
   const commitCount = log?.commits.length ?? 0;
+  const remotes = useMemo(() => log?.remotes ?? [], [log]);
+  const expandedIndex = useMemo(
+    () => (expanded ? layout.rows.findIndex((row) => row.commit.hash === expanded) : -1),
+    [expanded, layout.rows],
+  );
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    let frame = 0;
+    const sync = () => {
+      frame = 0;
+      const nextTop = list.scrollTop;
+      const nextHeight = list.clientHeight || 600;
+      setViewport((current) => current.scrollTop === nextTop && current.height === nextHeight ? current : { scrollTop: nextTop, height: nextHeight });
+    };
+    const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(sync); };
+    const observer = new ResizeObserver(sync);
+    observer.observe(list);
+    list.addEventListener("scroll", onScroll, { passive: true });
+    sync();
+    return () => {
+      observer.disconnect();
+      list.removeEventListener("scroll", onScroll);
+      window.cancelAnimationFrame(frame);
+    };
+  }, [commitCount, selected]);
+
+  useLayoutEffect(() => {
+    const panel = expandedPanelRef.current;
+    if (!panel || expandedIndex < 0) {
+      setExpandedHeight(0);
+      return;
+    }
+    const measure = () => {
+      const next = Math.round(panel.getBoundingClientRect().height);
+      setExpandedHeight((current) => current === next ? current : next);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    measure();
+    return () => observer.disconnect();
+  }, [expandedIndex, files, filesLoading, filesError]);
+
+  const windowSlice = useMemo(
+    () => gitHistoryViewport(layout.rows.length, viewport.scrollTop - HEADER_HEIGHT, viewport.height, expandedIndex, expandedHeight, GIT_HISTORY_ROW_HEIGHT),
+    [layout.rows.length, viewport.scrollTop, viewport.height, expandedIndex, expandedHeight],
+  );
 
   const descriptionWidth = () => descriptionRef.current?.getBoundingClientRect().width || DESCRIPTION_MIN_WIDTH;
 
@@ -170,8 +236,12 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
   function beginResize(event: ReactPointerEvent<HTMLSpanElement>, handle: ColumnHandle) {
     if (event.button !== 0) return;
     const startWidth = columnWidth(handle);
-    pinDescription();
-    drag.current = { handle, startX: event.clientX, startWidth };
+    const pinnedDescription = customWidths.description === undefined ? Math.round(descriptionWidth()) : undefined;
+    if (pinnedDescription !== undefined && tableRef.current) {
+      tableRef.current.style.setProperty("--git-description-width", `${pinnedDescription}px`);
+      tableRef.current.style.setProperty("--git-description-max", `${pinnedDescription}px`);
+    }
+    drag.current = { handle, startX: event.clientX, startWidth, currentWidth: startWidth, pinnedDescription };
     event.currentTarget.setPointerCapture(event.pointerId);
     event.preventDefault();
     document.body.classList.add("resizing");
@@ -181,13 +251,31 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
     const state = drag.current;
     if (!state) return;
     const width = resizeColumnWidth(state.startWidth, event.clientX - state.startX, minimumWidth(state.handle));
-    setCustomWidths((current) => ({ ...current, [state.handle]: width }));
+    state.currentWidth = width;
+    const table = tableRef.current;
+    if (!table) return;
+    if (state.handle === "description") {
+      table.style.setProperty("--git-description-width", `${width}px`);
+      table.style.setProperty("--git-description-max", `${width}px`);
+    } else {
+      table.style.setProperty(`--git-${state.handle}-width`, `${width}px`);
+    }
+  }
+
+  function commitDragResize() {
+    const state = drag.current;
+    if (!state) return;
+    drag.current = null;
+    document.body.classList.remove("resizing");
+    setCustomWidths((current) => ({
+      ...current,
+      ...(state.pinnedDescription !== undefined && current.description === undefined ? { description: state.pinnedDescription } : {}),
+      [state.handle]: state.currentWidth,
+    }));
   }
 
   function endResize(event: ReactPointerEvent<HTMLSpanElement>) {
-    if (!drag.current) return;
-    drag.current = null;
-    document.body.classList.remove("resizing");
+    commitDragResize();
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   }
 
@@ -198,7 +286,7 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
       onPointerMove={moveResize}
       onPointerUp={endResize}
       onPointerCancel={endResize}
-      onLostPointerCapture={() => { drag.current = null; document.body.classList.remove("resizing"); }}
+      onLostPointerCapture={commitDragResize}
       onDoubleClick={(event) => { event.preventDefault(); setCustomWidths({}); }}
       onKeyDown={(event: ReactKeyboardEvent<HTMLSpanElement>) => {
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -216,22 +304,26 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
     }
   }
 
-  function toggleCommit(row: GraphRow) {
-    const { hash } = row.commit;
-    if (expanded === hash) {
-      setExpanded(null);
-      return;
-    }
-    setExpanded(hash);
-    setFiles(null);
-    setFilesError(null);
-    setFilesLoading(true);
-    const request = ++filesRequest.current;
-    api.gitCommitFiles(workspace, hash)
-      .then((result) => { if (request === filesRequest.current) setFiles(result); })
-      .catch((reason: unknown) => { if (request === filesRequest.current) setFilesError(String(reason)); })
-      .finally(() => { if (request === filesRequest.current) setFilesLoading(false); });
-  }
+  const toggleCommit = useCallback((hash: string) => {
+    setExpanded((current) => {
+      if (current === hash) return null;
+      setFiles(null);
+      setFilesError(null);
+      setFilesLoading(true);
+      const request = ++filesRequest.current;
+      api.gitCommitFiles(workspace, hash)
+        .then((result) => { if (request === filesRequest.current) setFiles(result); })
+        .catch((reason: unknown) => { if (request === filesRequest.current) setFilesError(String(reason)); })
+        .finally(() => { if (request === filesRequest.current) setFilesLoading(false); });
+      return hash;
+    });
+  }, [workspace]);
+
+  const openCommitMenu = useCallback((hash: string, shortHash: string, x: number, y: number) => {
+    setMenu({ hash, shortHash, x, y });
+  }, []);
+
+  const visibleRows = layout.rows.slice(windowSlice.start, windowSlice.end);
 
   return <section className="git-history" role="region" aria-label="Grafo Git">
     <header className="git-history-header">
@@ -246,8 +338,8 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
     {selected ? <CommitDiff key={`${selected.hash}:${selected.path}`} workspace={workspace} hash={selected.hash} shortHash={selected.shortHash} path={selected.path} oldPath={selected.oldPath} onBack={() => setSelected(null)} />
       : loading && !log ? <div className="git-history-empty" role="status">Lettura cronologia Git…</div>
       : !log || commitCount === 0 ? <div className="git-history-empty">Nessun commit da mostrare.</div>
-      : <div className="scroll-area git-history-list" tabIndex={0} aria-label="Commit del repository">
-        <div className="git-history-table" role="table" style={tableStyle}>
+      : <div ref={listRef} className="scroll-area git-history-list" tabIndex={0} aria-label="Commit del repository" style={{ overflowAnchor: "none" }}>
+        <div ref={tableRef} className="git-history-table" role="table" aria-rowcount={commitCount} style={tableStyle}>
           <div className="git-history-table-header" role="row">
             <span role="columnheader">Grafo{resizer("graph", "Ridimensiona la colonna Grafo")}</span>
             <span role="columnheader" ref={descriptionRef}>Descrizione{resizer("description", "Ridimensiona la colonna Descrizione")}</span>
@@ -255,25 +347,35 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
             <span role="columnheader">Autore{resizer("author", "Ridimensiona la colonna Autore")}</span>
             <span role="columnheader">Commit{resizer("hash", "Ridimensiona la colonna Commit")}</span>
           </div>
-          {layout.rows.map((row) => <Fragment key={row.commit.hash}>
-            <CommitRow row={row} width={graphWidth} remotes={log?.remotes ?? []} expanded={expanded === row.commit.hash}
-              onSelect={() => toggleCommit(row)}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                setMenu({ hash: row.commit.hash, shortHash: row.commit.shortHash, x: event.clientX, y: event.clientY });
-              }} />
-            {expanded === row.commit.hash && <div className="git-commit-files" role="region" aria-label="File modificati dal commit">
-              {filesLoading ? <div className="git-commit-files-state" role="status">Lettura file del commit…</div>
-                : filesError ? <div role="alert" className="git-commit-files-state is-error">{filesError}</div>
-                : !files || files.length === 0 ? <div className="git-commit-files-state">Nessun file modificato in questo commit.</div>
-                : files.map((file) => <button type="button" key={file.path} className="git-commit-file" onClick={() => setSelected({ hash: row.commit.hash, shortHash: row.commit.shortHash, path: file.path, oldPath: file.oldPath })} title={`Confronta ${file.path} con il commit precedente`}>
-                  <span className={`git-commit-file-status is-${file.status.toLowerCase()}`}>{file.status}</span>
-                  <FileTypeIcon path={file.path} className="h-[16px] w-[16px] shrink-0" />
-                  <span className="git-commit-file-path">{file.path}</span>
-                  {file.oldPath && <span className="git-commit-file-old">{file.oldPath}</span>}
-                </button>)}
-            </div>}
-          </Fragment>)}
+          {windowSlice.topSpacer > 0 && <div aria-hidden="true" style={{ height: windowSlice.topSpacer }} />}
+          {visibleRows.map((row, offset) => {
+            const index = windowSlice.start + offset;
+            return <Fragment key={row.commit.hash}>
+              <CommitRow
+                row={row}
+                rowIndex={index + 1}
+                width={graphWidth}
+                remotes={remotes}
+                shortDateLabel={formattedDates.short[index]}
+                longDateLabel={formattedDates.long[index]}
+                expanded={expanded === row.commit.hash}
+                onSelect={toggleCommit}
+                onContextMenu={openCommitMenu}
+              />
+              {expanded === row.commit.hash && <div ref={expandedPanelRef} className="git-commit-files" role="region" aria-label="File modificati dal commit">
+                {filesLoading ? <div className="git-commit-files-state" role="status">Lettura file del commit…</div>
+                  : filesError ? <div role="alert" className="git-commit-files-state is-error">{filesError}</div>
+                  : !files || files.length === 0 ? <div className="git-commit-files-state">Nessun file modificato in questo commit.</div>
+                  : files.map((file) => <button type="button" key={file.path} className="git-commit-file" onClick={() => setSelected({ hash: row.commit.hash, shortHash: row.commit.shortHash, path: file.path, oldPath: file.oldPath })} title={`Confronta ${file.path} con il commit precedente`}>
+                    <span className={`git-commit-file-status is-${file.status.toLowerCase()}`}>{file.status}</span>
+                    <FileTypeIcon path={file.path} className="h-[16px] w-[16px] shrink-0" />
+                    <span className="git-commit-file-path">{file.path}</span>
+                    {file.oldPath && <span className="git-commit-file-old">{file.oldPath}</span>}
+                  </button>)}
+              </div>}
+            </Fragment>;
+          })}
+          {windowSlice.bottomSpacer > 0 && <div aria-hidden="true" style={{ height: windowSlice.bottomSpacer }} />}
         </div>
       </div>}
     {!selected && log?.truncated && <div className="git-history-more">
@@ -295,16 +397,20 @@ export function GitHistory({ workspace, version, refreshToken, busy, onBusyChang
   </section>;
 }
 
-function CommitRow({ row, width, remotes, expanded, onSelect, onContextMenu }: {
-  row: GraphRow; width: number; remotes: string[]; expanded: boolean; onSelect: () => void;
-  onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => void;
+const CommitRow = memo(function CommitRow({ row, rowIndex, width, remotes, shortDateLabel, longDateLabel, expanded, onSelect, onContextMenu }: {
+  row: GraphRow; rowIndex: number; width: number; remotes: string[]; shortDateLabel: string; longDateLabel: string; expanded: boolean;
+  onSelect: (hash: string) => void;
+  onContextMenu: (hash: string, shortHash: string, x: number, y: number) => void;
 }) {
   const { commit } = row;
-  return <div className={`git-history-row ${expanded ? "is-expanded" : ""}`} role="row" tabIndex={0} aria-expanded={expanded}
-    onClick={onSelect}
-    onContextMenu={onContextMenu}
-    onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(); } }}
-    title={`${commit.hash}\n${commit.author} <${commit.email}>\n${dateLabel(commit.date, true)}`}>
+  return <div className={`git-history-row ${expanded ? "is-expanded" : ""}`} role="row" aria-rowindex={rowIndex} tabIndex={0} aria-expanded={expanded}
+    onClick={() => onSelect(commit.hash)}
+    onContextMenu={(event: ReactMouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      onContextMenu(commit.hash, commit.shortHash, event.clientX, event.clientY);
+    }}
+    onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(commit.hash); } }}
+    title={`${commit.hash}\n${commit.author} <${commit.email}>\n${longDateLabel}`}>
     <span className="git-history-graph" role="cell"><GraphCell row={row} width={width} /></span>
     <span className="git-history-description" role="cell">
       <span className="git-history-subject-text">{commit.subject}</span>
@@ -314,11 +420,11 @@ function CommitRow({ row, width, remotes, expanded, onSelect, onContextMenu }: {
       })}
       {commit.unpushed && <span className="git-ref is-unpushed" title="Commit locale non ancora inviato al remoto">da inviare</span>}
     </span>
-    <span className="git-history-date" role="cell">{dateLabel(commit.date)}</span>
+    <span className="git-history-date" role="cell">{shortDateLabel}</span>
     <span className="git-history-author" role="cell">{commit.author}</span>
     <span className="git-history-hash" role="cell">{commit.shortHash}</span>
   </div>;
-}
+});
 
 function GraphCell({ row, width }: { row: GraphRow; width: number }) {
   const x = (lane: number) => 12 + lane * LANE_WIDTH;

@@ -1,25 +1,23 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { ActivityBar } from "./components/ActivityBar";
+import { ActivityBar as ActivityBarComponent } from "./components/ActivityBar";
 import { AgentLoading } from "./components/AgentLoading";
 import { AboutModal } from "./components/AboutModal";
-import { BranchPicker } from "./components/BranchPicker";
+import { BranchPicker as BranchPickerComponent } from "./components/BranchPicker";
 import { BuildPanel as BuildPanelComponent } from "./components/BuildPanel";
 import { CloseConfirmModal } from "./components/CloseConfirmModal";
 import { ConfirmHost } from "./components/ConfirmModal";
 import { FileExplorer as FileExplorerComponent } from "./components/FileExplorer";
 import { FileTypeIcon } from "./components/FileTypeIcon";
 import { GitPanel as GitPanelComponent } from "./components/GitPanel";
-import { GitDiff } from "./components/GitDiff";
-import { GitHistory as GitHistoryComponent } from "./components/GitHistory";
 import { CloudDownIcon, CloudUpIcon, GitBranchIcon, RefreshIcon, StatusBranchIcon, StatusErrorIcon, StatusSyncIcon, StatusWarningIcon, SyncIcon, XIcon } from "./components/Icons";
 import { NewProjectModal } from "./components/NewProjectModal";
 import { OpenInWindowModal } from "./components/OpenInWindowModal";
 import { SearchPanel as SearchPanelComponent } from "./components/SearchPanel";
 import { SettingsModal } from "./components/SettingsModal";
-import { SidebarHeader } from "./components/SidebarHeader";
+import { SidebarHeader as SidebarHeaderComponent } from "./components/SidebarHeader";
 import { SplashScreen } from "./components/SplashScreen";
 import { StartScreen } from "./components/StartScreen";
-import { TitleBar } from "./components/TitleBar";
+import { TitleBar as TitleBarComponent } from "./components/TitleBar";
 import { TerminalPanel as TerminalPanelComponent } from "./components/TerminalPanel";
 import { WindowResizeHandles } from "./components/WindowResizeHandles";
 import { readStored, writeStored } from "./lib/storage";
@@ -29,7 +27,7 @@ import { confirmAction } from "./lib/confirm";
 import { addRecent, listRecents } from "./lib/recents";
 import { loadPrefs, resetPrefs, savePref, type Prefs } from "./lib/prefs";
 import { applyTheme, subscribeTheme } from "./lib/appearance";
-import { api, isTauri, onDiagnostics, onFsChanged, onWorkspaceChanged } from "./lib/tauri";
+import { api, consumeRecentSelfSaves, isTauri, onDiagnostics, onFsChanged, onWorkspaceChanged } from "./lib/tauri";
 import { closeIntelligence, readNavigationTarget, saveIntelligence, suspendIntelligence, syncIntelligence, type NavigationTarget } from "./lib/intelligence";
 import { applyMutationToTabs, movedPath, pathContains } from "./lib/fileOperations";
 import { useSyncedScroll } from "./lib/syncScroll";
@@ -45,8 +43,10 @@ const EMPTY_GIT: GitStatus = { isRepo: false, branch: "", changes: [], upstream:
 type PendingOpen =
   | { kind: "recent"; path: string; name: string }
   | { kind: "create"; parent: string; name: string };
-const EditorPane = lazy(() => import("./components/EditorPane").then((module) => ({ default: module.EditorPane })));
+const EditorPane = memo(lazy(() => import("./components/EditorPane").then((module) => ({ default: module.EditorPane }))));
 const TerminalSession = lazy(() => import("./components/TerminalSession").then((module) => ({ default: module.TerminalSession })));
+const GitDiff = memo(lazy(() => import("./components/GitDiff").then((module) => ({ default: module.GitDiff }))));
+const GitHistory = memo(lazy(() => import("./components/GitHistory").then((module) => ({ default: module.GitHistory }))));
 const normalPath = (path: string) => path.replace(/\\/g, "/");
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
 const sameWorkspace = (left: string, right: string) => {
@@ -56,14 +56,17 @@ const sameWorkspace = (left: string, right: string) => {
 };
 const AUTOSAVE_DELAY = 500;
 const AGENT_CLOSE_WARNING = "La sessione AGENT verrà chiusa. Se l'agente sta lavorando, il suo lavoro s'interromperà bruscamente e potresti perdere del lavoro.";
+const TitleBar = memo(TitleBarComponent);
+const ActivityBar = memo(ActivityBarComponent);
+const SidebarHeader = memo(SidebarHeaderComponent);
+const BranchPicker = memo(BranchPickerComponent);
 const BuildPanel = memo(BuildPanelComponent);
 const SearchPanel = memo(SearchPanelComponent);
 const GitPanel = memo(GitPanelComponent);
-const GitHistory = memo(GitHistoryComponent);
 const TerminalPanel = memo(TerminalPanelComponent);
 // Typing changes the tab text, but usually leaves Explorer's modified paths unchanged.
 const FileExplorer = memo(FileExplorerComponent, (previous, next) =>
-  previous.workspace === next.workspace && previous.version === next.version
+  previous.workspace === next.workspace && previous.version === next.version && previous.changedPaths === next.changedPaths
   && previous.activePath === next.activePath && previous.visible === next.visible && previous.openRequest === next.openRequest && previous.createRequest === next.createRequest
   && previous.collapseRequest === next.collapseRequest
   && previous.onOpen === next.onOpen && previous.onCreated === next.onCreated && previous.onMutate === next.onMutate
@@ -101,6 +104,7 @@ export default function App() {
   const fileMutationRef = useRef<string | null>(null);
   const deferredFsChanges = useRef(new Set<string>());
   const [explorerVersion, setExplorerVersion] = useState(0);
+  const [explorerChangedPaths, setExplorerChangedPaths] = useState<string[] | null>(null);
   const [gitVersion, setGitVersion] = useState(0);
   const [tasksVersion, setTasksVersion] = useState(0);
   const [git, setGit] = useState<GitStatus>(EMPTY_GIT);
@@ -149,6 +153,12 @@ export default function App() {
   diffPathRef.current = diffPath;
   workspaceRef.current = workspace;
   activeViewRef.current = activeView;
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+  const skipNextGitStatusRef = useRef(false);
+  const showDiffRef = useRef(false);
+  const searchActiveRef = useRef(false);
   const revealNonce = useRef(0);
   const explorerRevealNonce = useRef(0);
   const gitRequest = useRef(0);
@@ -163,6 +173,8 @@ export default function App() {
   historyVisibleRef.current = historyVisible;
   const changePaths = useMemo(() => buildChangeMap(git.changes, { includeDeleted: false }), [git]);
   const showDiff = Boolean(diffMode && !historyVisible && comparedPath && git.isRepo);
+  showDiffRef.current = showDiff;
+  searchActiveRef.current = activeView === "search" && !sidebarCollapsed && mode === "ide" && !showProjects;
   const gitBusy = fetchingGit || gitStatusBusy || gitHistoryBusy;
   const refreshGitHistory = useCallback(() => {
     if (!historyVisibleRef.current) return;
@@ -227,7 +239,6 @@ export default function App() {
   useEffect(() => { if (mode === "ide") setIdeOpened(true); }, [mode]);
   useEffect(() => writeStored("helmcode.view", activeView), [activeView]);
   useEffect(() => writeStored("helmcode.sidebar.collapsed", sidebarCollapsed), [sidebarCollapsed]);
-  useEffect(() => writeStored("helmcode.sidebar.width", sidebarWidth), [sidebarWidth]);
   useEffect(() => {
     setWindowTitle(workspace ? `${basename(workspace)} - ${APP_NAME}` : APP_NAME);
   }, [workspace]);
@@ -332,7 +343,8 @@ export default function App() {
       if (request !== gitRequest.current) return;
       setGit((current) => sameGitStatus(current, status) ? current : status);
       if (fetched) {
-        refreshGitHistory();
+        // gitFetch already returned fresh status; notify consumers without re-running gitStatus.
+        skipNextGitStatusRef.current = true;
         setGitVersion((version) => version + 1);
       }
     }, () => {
@@ -362,6 +374,10 @@ export default function App() {
 
   useEffect(() => {
     if (!workspace || document.hidden) return;
+    if (skipNextGitStatusRef.current) {
+      skipNextGitStatusRef.current = false;
+      return;
+    }
     gitRefresh.current?.request();
   }, [workspace, gitVersion]);
 
@@ -476,9 +492,14 @@ export default function App() {
     if (fileMutationRef.current) return;
     const tab = tabsRef.current.find((item) => item.path === path);
     if (!tab || tab.external) return;
+    const wasDirty = tab.content !== tab.savedContent;
+    const isDirty = content !== tab.savedContent;
     const updated = tabsRef.current.map((item) => item.path === path ? { ...item, content } : item);
     tabsRef.current = updated;
-    setTabs(updated);
+    // Skip re-rendering App while typing unless dirty state flipped or Diff/Search need live text.
+    if (wasDirty !== isDirty || showDiffRef.current || searchActiveRef.current) {
+      setTabs(updated);
+    }
     scheduleAutosave(path, content);
   }, [scheduleAutosave]);
 
@@ -532,6 +553,9 @@ export default function App() {
   const handleFsChanged = useCallback((paths: string[]) => {
     if (fileMutationRef.current) { paths.forEach((path) => deferredFsChanges.current.add(path)); return; }
     const changedWorkspace = workspaceRef.current;
+    // Ignore the watcher echo of our own atomic save: saveContent already refreshed Explorer & Git.
+    if (consumeRecentSelfSaves(changedWorkspace, paths)) return;
+    setExplorerChangedPaths(paths);
     setExplorerVersion((version) => version + 1);
     setGitVersion((version) => version + 1);
     if (paths.some((path) => /(^|\/)(package\.json|Cargo\.toml|pom\.xml|pnpm-lock\.yaml|yarn\.lock)$/.test(path))) setTasksVersion((version) => version + 1);
@@ -744,6 +768,7 @@ export default function App() {
       const now = Date.now();
       if (now - lastFocusRefresh < 500) return;
       lastFocusRefresh = now;
+      setExplorerChangedPaths(null);
       setExplorerVersion((version) => version + 1);
     };
     window.addEventListener("blur", flush);
@@ -872,7 +897,8 @@ export default function App() {
     setMode("ide");
     setActiveView(view);
     setSidebarCollapsed(false);
-    if (view === "explorer") setExplorerVersion((version) => version + 1);
+    if (view === "search") setTabs(tabsRef.current);
+    if (view === "explorer") { setExplorerChangedPaths(null); setExplorerVersion((version) => version + 1); }
     if (view === "git") { setDiffMode(false); setShowHistory(true); }
     else setShowHistory(false);
   }, []);
@@ -923,7 +949,7 @@ export default function App() {
         if (workspaceRef.current !== requestedWorkspace) return;
         ++gitRequest.current;
         setGit(status);
-        refreshGitHistory();
+        skipNextGitStatusRef.current = true;
         setGitVersion((version) => version + 1);
         return;
       }
@@ -932,7 +958,7 @@ export default function App() {
         if (workspaceRef.current !== requestedWorkspace) return;
         ++gitRequest.current;
         setGit(outcome.status);
-        refreshGitHistory();
+        skipNextGitStatusRef.current = true;
         setGitVersion((version) => version + 1);
         if (outcome.conflicts.length > 0) {
           notify("Pull completato con conflitti: risolvili dal pannello Git.");
@@ -944,7 +970,7 @@ export default function App() {
         if (workspaceRef.current !== requestedWorkspace) return;
         ++gitRequest.current;
         setGit(status);
-        refreshGitHistory();
+        skipNextGitStatusRef.current = true;
         setGitVersion((version) => version + 1);
       }
     } catch (error) {
@@ -958,6 +984,7 @@ export default function App() {
     return () => document.removeEventListener("keydown", escape, true);
   }, [syncMenuOpen]);
   const refreshSidebar = useCallback(() => {
+    setExplorerChangedPaths(null);
     setExplorerVersion((version) => version + 1);
     setGitVersion((version) => version + 1);
     setTasksVersion((version) => version + 1);
@@ -972,6 +999,7 @@ export default function App() {
       if (workspaceRef.current !== requestedWorkspace) return;
       ++gitRequest.current;
       setGit(outcome.status);
+      skipNextGitStatusRef.current = true;
       setGitVersion((version) => version + 1);
       notify(outcome.conflicts.length > 0
         ? "Cherry-pick con conflitti: risolvili dal pannello Git."
@@ -985,17 +1013,24 @@ export default function App() {
     if (event.button !== 0) return;
     event.preventDefault();
     const startX = event.clientX;
-    const startWidth = sidebarWidth;
-    const move = (next: MouseEvent) => setSidebarWidth(Math.min(360, Math.max(180, startWidth + next.clientX - startX)));
+    const startWidth = sidebarWidthRef.current;
+    let currentWidth = startWidth;
+    const move = (next: MouseEvent) => {
+      currentWidth = Math.min(360, Math.max(180, Math.round(startWidth + next.clientX - startX)));
+      sidebarWidthRef.current = currentWidth;
+      if (sidebarRef.current) sidebarRef.current.style.width = `${currentWidth}px`;
+    };
     const stop = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", stop);
       document.body.classList.remove("resizing");
+      setSidebarWidth(currentWidth);
+      writeStored("helmcode.sidebar.width", currentWidth);
     };
     document.body.classList.add("resizing");
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", stop);
-  }, [sidebarWidth]);
+  }, []);
 
   const replaceInProject = useCallback(async (request: ReplaceRequest): Promise<ReplaceResult> => {
     if (fileMutationRef.current) throw new Error("Attendi il completamento dell'operazione in corso.");
@@ -1210,6 +1245,7 @@ export default function App() {
   }, [notify, showProjects, showView, toggleTerminal, toggleView, workspace]);
 
   const openDiff = useCallback((path: string) => {
+    setTabs(tabsRef.current);
     setDiffPath(path);
     setActivePath(null);
     setShowHistory(false);
@@ -1218,6 +1254,7 @@ export default function App() {
   }, [openFile, git.changes]);
 
   const openExplorerFile = useCallback((path: string) => {
+    setTabs(tabsRef.current);
     setDiffPath(null);
     void openFile(path);
   }, [openFile]);
@@ -1227,6 +1264,22 @@ export default function App() {
     setSidebarCollapsed(false);
     setShowHistory(false);
     setExplorerReveal({ path: normalPath(path), nonce: ++explorerRevealNonce.current });
+  }, []);
+
+  const showProjectsScreen = useCallback(() => setShowProjects(true), []);
+  const openFolderAction = useCallback(() => { void pickWorkspace(); }, [pickWorkspace]);
+  const openNewProject = useCallback(() => setNewProjectOpen(true), []);
+  const openNewWindowAction = useCallback(() => { void openEmptyWindow(); }, [openEmptyWindow]);
+  const openRecentProject = useCallback((path: string) => { void requestOpenRecent(path); }, [requestOpenRecent]);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const openAbout = useCallback(() => setAboutOpen(true), []);
+  const toggleTerminalsPanel = useCallback(() => setTerminalOpen((current) => !current), []);
+  const createExplorerEntry = useCallback((kind: "file" | "folder") => setExplorerCreateRequest((current) => ({ id: current.id + 1, kind })), []);
+  const collapseExplorerAll = useCallback(() => setExplorerCollapseRequest((value) => value + 1), []);
+  const handleSaveTab = useCallback((path: string) => { void saveTab(path); }, [saveTab]);
+  const toggleDiffMode = useCallback(() => {
+    setTabs(tabsRef.current);
+    setDiffMode((current) => !current);
   }, []);
 
   return (
@@ -1241,21 +1294,21 @@ export default function App() {
             modifiedCount={git.changes.length}
             hasUnsavedChanges={dirtyPaths.size > 0}
             autoCheckUpdates={prefs.autoCheckUpdates && !showProjects}
-            onShowProjects={() => setShowProjects(true)}
-            onOpenFolder={() => void pickWorkspace()}
-            onNewProject={() => setNewProjectOpen(true)}
-            onNewWindow={() => void openEmptyWindow()}
-            onOpenRecent={(path) => void requestOpenRecent(path)}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onOpenAbout={() => setAboutOpen(true)}
+            onShowProjects={showProjectsScreen}
+            onOpenFolder={openFolderAction}
+            onNewProject={openNewProject}
+            onNewWindow={openNewWindowAction}
+            onOpenRecent={openRecentProject}
+            onOpenSettings={openSettings}
+            onOpenAbout={openAbout}
             onSaveAll={saveBeforeBuild}
           />
           <div className="workspace-body">
             <div className="ide-workspace" style={{ display: mode === "ide" ? "flex" : "none" }}>
-              <ActivityBar active={activeView} collapsed={sidebarCollapsed} modifiedCount={git.changes.length} problemCount={errorCount + warningCount} onSelect={toggleView} terminalOpen={terminalOpen} onToggleTerminals={() => setTerminalOpen((current) => !current)} />
-              <aside className="project-sidebar" style={{ width: sidebarWidth, display: sidebarCollapsed ? "none" : "flex" }} aria-label="Pannello del progetto">
-                <SidebarHeader view={activeView} searchScope={searchScope} canSearchFile={Boolean(activeTab && !activeTab.external)} searchFileName={activeTab?.name ?? null} onSearchScopeChange={setSearchScope} onCreate={(kind) => setExplorerCreateRequest((current) => ({ id: current.id + 1, kind }))} onRefresh={refreshSidebar} onCollapseAll={() => setExplorerCollapseRequest((value) => value + 1)} />
-                <div className="sidebar-content" hidden={activeView !== "explorer"}><FileExplorer createRequest={explorerCreateRequest} collapseRequest={explorerCollapseRequest} onCreated={refreshSidebar} workspace={workspace} version={explorerVersion} changes={changePaths} activePath={activeTab?.external ? null : activePath} openRequest={fileOpenRequest} visible={activeView === "explorer" && !sidebarCollapsed && mode === "ide" && !showProjects} onOpen={openExplorerFile} onMutate={mutateFiles} revealRequest={explorerReveal} /></div>
+              <ActivityBar active={activeView} collapsed={sidebarCollapsed} modifiedCount={git.changes.length} problemCount={errorCount + warningCount} onSelect={toggleView} terminalOpen={terminalOpen} onToggleTerminals={toggleTerminalsPanel} />
+              <aside ref={sidebarRef} className="project-sidebar" style={{ width: sidebarWidth, display: sidebarCollapsed ? "none" : "flex" }} aria-label="Pannello del progetto">
+                <SidebarHeader view={activeView} searchScope={searchScope} canSearchFile={Boolean(activeTab && !activeTab.external)} searchFileName={activeTab?.name ?? null} onSearchScopeChange={setSearchScope} onCreate={createExplorerEntry} onRefresh={refreshSidebar} onCollapseAll={collapseExplorerAll} />
+                <div className="sidebar-content" hidden={activeView !== "explorer"}><FileExplorer createRequest={explorerCreateRequest} collapseRequest={explorerCollapseRequest} onCreated={refreshSidebar} workspace={workspace} version={explorerVersion} changedPaths={explorerChangedPaths} changes={changePaths} activePath={activeTab?.external ? null : activePath} openRequest={fileOpenRequest} visible={activeView === "explorer" && !sidebarCollapsed && mode === "ide" && !showProjects} onOpen={openExplorerFile} onMutate={mutateFiles} revealRequest={explorerReveal} /></div>
                 <div className="sidebar-content" hidden={activeView !== "search"}><SearchPanel workspace={workspace} active={activeView === "search" && !sidebarCollapsed && mode === "ide" && !showProjects} tabs={tabs} activeTab={activeTab} version={explorerVersion} focusRequest={searchFocus} disabled={mutatingFiles} onOpenAt={openAt} onReplace={replaceInProject} onSearchChange={setEditorSearch} scope={searchScope} /></div>
                 <div className="sidebar-content" hidden={activeView !== "git"}><GitPanel workspace={workspace} status={git} activePath={activePath} onReveal={revealInExplorer} onDiff={openDiff} onRevert={revertFile} onRevertAll={revertAll} onRefresh={refreshSidebar} onBeforeMerge={canMerge} onNotify={notify} /></div>
                 <div className="sidebar-content" hidden={activeView !== "build"}><BuildPanel problemsRequest={problemsRequest} workspace={workspace} version={tasksVersion} diagnostics={diagnostics} onDiagnosticsChange={setBuildDiagnostics} onBeforeRun={saveBeforeBuild} onOpenAt={openAt} /></div>
@@ -1272,7 +1325,7 @@ export default function App() {
                         <div key={tab.path} className={`file-tab ${tab.path === activePath ? "is-active" : ""}`}
                           onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeTab(tab.path); } }}
                           onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}>
-                          <button type="button" role="tab" aria-selected={tab.path === activePath} title={showTabDiff ? `${tab.path} · Diff (sola lettura)` : tab.path} onClick={() => { setActivePath(tab.path); setDiffPath(null); setShowHistory(false); }} className="file-tab-select">
+                          <button type="button" role="tab" aria-selected={tab.path === activePath} title={showTabDiff ? `${tab.path} · Diff (sola lettura)` : tab.path} onClick={() => { setTabs(tabsRef.current); setActivePath(tab.path); setDiffPath(null); setShowHistory(false); }} className="file-tab-select">
                             <FileTypeIcon path={tab.path} className="h-[18px] w-[18px] shrink-0" />
                             <span className="max-w-[160px] truncate">{tab.name}</span>
                             {showTabDiff && <span className="file-tab-diff" title="Diff in sola lettura" aria-label="Diff in sola lettura">Diff</span>}
@@ -1283,18 +1336,18 @@ export default function App() {
                       );
                     })}
                   </div>
-                  {comparedPath && <button type="button" disabled={!git.isRepo} aria-pressed={diffMode} onClick={() => setDiffMode((current) => !current)} className={`diff-toggle ${diffMode ? "is-active" : ""}`} title={git.isRepo ? "Mostra le differenze dei file modificati (sola lettura)" : "Il progetto non è un repository Git"}><GitBranchIcon className="h-4 w-4" /><span>Diff</span></button>}
+                  {comparedPath && <button type="button" disabled={!git.isRepo} aria-pressed={diffMode} onClick={toggleDiffMode} className={`diff-toggle ${diffMode ? "is-active" : ""}`} title={git.isRepo ? "Mostra le differenze dei file modificati (sola lettura)" : "Il progetto non è un repository Git"}><GitBranchIcon className="h-4 w-4" /><span>Diff</span></button>}
                 </div>}
                 {!historyVisible && activeTab && !(showDiff && comparedPath) && <div className="file-breadcrumb"><span>{activeTab.path.split("/").slice(0, -1).join(" / ")}</span><span className="text-[var(--secondary)]">{activeTab.name}</span>{dirtyPaths.has(activeTab.path) && <button type="button" className="ml-auto text-[var(--accent)]" onClick={() => void saveTab(activeTab.path)}>Salva <kbd>Ctrl S</kbd></button>}</div>}
                 <div className={`editor-content ${showDiff && comparedPath ? "with-diff" : ""}`}>
                   <div className="editor-document" hidden={historyVisible}>
-                    <div className="editor-fill">{ideOpened && <Suspense fallback={<div className="panel-empty">Apertura editor…</div>}><EditorPane workspace={workspace} locked={mutatingFiles} tab={activeTab} diagnostics={activeDiagnostics} reveal={reveal} search={editorSearch} onChange={handleChange} onSave={(path) => void saveTab(path)} onNavigate={openSymbol} onFindInFile={findInFile} onScroller={setEditorScroller} /></Suspense>}</div>
+                    <div className="editor-fill">{ideOpened && <Suspense fallback={<div className="panel-empty">Apertura editor…</div>}><EditorPane workspace={workspace} locked={mutatingFiles} tab={activeTab} diagnostics={activeDiagnostics} reveal={reveal} search={editorSearch} onChange={handleChange} onSave={handleSaveTab} onNavigate={openSymbol} onFindInFile={findInFile} onScroller={setEditorScroller} /></Suspense>}</div>
                   </div>
                   {showDiff && comparedPath && <section className="diff-document" aria-label="Differenze del file rispetto a Git (sola lettura)">
                     <div className="diff-header"><GitBranchIcon className="h-4 w-4" /><span>Differenze · HEAD</span><span className="diff-readonly">Sola lettura</span><button type="button" className="ml-auto icon-button" title="Chiudi differenze" aria-label="Chiudi differenze" onClick={() => { setDiffMode(false); setDiffPath(null); }}><XIcon className="h-3.5 w-3.5" /></button></div>
-                    <GitDiff workspace={workspace} path={comparedPath} content={activeTab?.content} version={gitVersion} onScroller={setDiffScroller} />
+                    <Suspense fallback={<div role="status" className="p-5 text-[13px] text-[var(--muted)]">Calcolo differenze…</div>}><GitDiff workspace={workspace} path={comparedPath} content={activeTab?.content} version={gitVersion} onScroller={setDiffScroller} /></Suspense>
                   </section>}
-                  {historyVisible && <GitHistory key={workspace} workspace={workspace} version={gitVersion} refreshToken={gitHistoryVersion} busy={gitSpinning} onBusyChange={handleGitHistoryBusy} onRefreshStart={startGitSpin} onCherryPick={cherryPickCommit} onNotify={notify} />}
+                  {historyVisible && <Suspense fallback={<div className="git-history-empty" role="status">Lettura cronologia Git…</div>}><GitHistory key={workspace} workspace={workspace} version={gitVersion} refreshToken={gitHistoryVersion} busy={gitSpinning} onBusyChange={handleGitHistoryBusy} onRefreshStart={startGitSpin} onCherryPick={cherryPickCommit} onNotify={notify} /></Suspense>}
                 </div>
                 <TerminalPanel key={workspace} open={terminalOpen} active={mode === "ide" && !showProjects} createRequest={newTerminalRequest} focusRequest={terminalFocusRequest} onHide={hideTerminals} onNotify={notify} />
               </main>

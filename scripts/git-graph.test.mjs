@@ -5,7 +5,7 @@ import ts from "typescript";
 
 const source = readFileSync(new URL("../src/lib/gitGraph.ts", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { GRAPH_COLORS, LANE_WIDTH, graphColumnWidth, laneColor, layoutCommitGraph } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
+const { GRAPH_COLORS, LANE_WIDTH, gitHistoryViewport, graphColumnWidth, laneColor, layoutCommitGraph } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
 const commit = (hash, parents, subject = hash) => ({ hash, shortHash: hash, parents, author: "Test", email: "test@example.test", date: "2026-11-12T10:00:00+01:00", subject, refs: [] });
 
 test("linear history keeps a single lane and connects each parent", () => {
@@ -49,4 +49,23 @@ test("lane colors provide twelve distinct values and repeat after the palette", 
   assert.equal(new Set(GRAPH_COLORS).size, 12);
   assert.equal(laneColor(12), laneColor(0));
   assert.notEqual(laneColor(0), laneColor(1));
+});
+
+test("gitHistoryViewport bounds mounted commit rows and preserves expanded height", () => {
+  assert.deepEqual(gitHistoryViewport(0, 0, 500), { start: 0, end: 0, topSpacer: 0, bottomSpacer: 0 });
+  const top = gitHistoryViewport(1000, 0, 620, -1, 0, 31, 10);
+  assert.equal(top.start, 0);
+  assert.equal(top.end, 31);
+  assert.equal(top.topSpacer, 0);
+  assert.equal(top.bottomSpacer, (1000 - 31) * 31);
+
+  const scrolledPastExpanded = gitHistoryViewport(1000, 500 * 31 + 200, 620, 5, 200, 31, 10);
+  assert.ok(scrolledPastExpanded.start > 5);
+  assert.equal(scrolledPastExpanded.topSpacer, scrolledPastExpanded.start * 31 + 200);
+  assert.equal(scrolledPastExpanded.bottomSpacer, (1000 - scrolledPastExpanded.end) * 31);
+
+  const beforeExpanded = gitHistoryViewport(1000, 0, 620, 500, 200, 31, 10);
+  assert.ok(beforeExpanded.end <= 500);
+  assert.equal(beforeExpanded.topSpacer, 0);
+  assert.equal(beforeExpanded.bottomSpacer, (1000 - beforeExpanded.end) * 31 + 200);
 });
