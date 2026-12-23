@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -12,6 +13,123 @@ use crate::fs_util;
 use crate::state::AppState;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone)]
+struct RepoContext {
+    prefix: String,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    merge_head: PathBuf,
+    cherry_pick_head: PathBuf,
+}
+
+#[derive(Clone)]
+struct CachedHeadBlob {
+    fingerprint: String,
+    content: Option<String>,
+}
+
+fn repo_context_cache() -> &'static Mutex<HashMap<PathBuf, RepoContext>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, RepoContext>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn head_blob_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedHeadBlob>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedHeadBlob>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolve_git_path(workspace: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    }
+}
+
+fn repo_context(workspace: &Path) -> Result<RepoContext> {
+    if let Ok(cache) = repo_context_cache().lock() {
+        if let Some(ctx) = cache.get(workspace) {
+            if ctx.git_dir.exists() {
+                return Ok(ctx.clone());
+            }
+        }
+    }
+    let raw = run(
+        workspace,
+        &[
+            "rev-parse",
+            "--show-prefix",
+            "--git-dir",
+            "--git-common-dir",
+            "--git-path",
+            "MERGE_HEAD",
+            "--git-path",
+            "CHERRY_PICK_HEAD",
+        ],
+    )?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut lines = text.lines();
+    let prefix = lines.next().unwrap_or_default().trim_end_matches('\r').to_string();
+    let git_dir_raw = lines.next().unwrap_or_default().trim_end_matches('\r');
+    let common_dir_raw = lines.next().unwrap_or_default().trim_end_matches('\r');
+    let merge_raw = lines.next().unwrap_or_default().trim_end_matches('\r');
+    let cherry_raw = lines.next().unwrap_or_default().trim_end_matches('\r');
+    let ctx = RepoContext {
+        prefix,
+        git_dir: resolve_git_path(workspace, git_dir_raw),
+        common_dir: resolve_git_path(workspace, common_dir_raw),
+        merge_head: resolve_git_path(workspace, merge_raw),
+        cherry_pick_head: resolve_git_path(workspace, cherry_raw),
+    };
+    if let Ok(mut cache) = repo_context_cache().lock() {
+        if cache.len() >= 16 && !cache.contains_key(workspace) {
+            cache.clear();
+        }
+        cache.insert(workspace.to_path_buf(), ctx.clone());
+    }
+    Ok(ctx)
+}
+
+fn evict_repo_context(workspace: &Path) {
+    if let Ok(mut cache) = repo_context_cache().lock() {
+        cache.remove(workspace);
+    }
+}
+
+/// Fast pure-filesystem fingerprint of `HEAD` (avoids spawning `git.exe` on repeated diffs).
+fn head_fingerprint(ctx: &RepoContext) -> Option<String> {
+    let head = std::fs::read_to_string(ctx.git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if let Some(reference) = trimmed.strip_prefix("ref: ") {
+        let reference = reference.trim();
+        for base in [&ctx.git_dir, &ctx.common_dir] {
+            if let Ok(oid) = std::fs::read_to_string(base.join(reference)) {
+                return Some(format!("{reference}:{}", oid.trim()));
+            }
+        }
+        if let Ok(packed) = std::fs::read_to_string(ctx.common_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                if line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((oid, name)) = line.split_once(' ') {
+                    if name.trim() == reference {
+                        return Some(format!("{reference}:{}", oid.trim()));
+                    }
+                }
+            }
+        }
+        // Unborn branch (ref does not exist yet)
+        return Some(format!("unborn:{reference}"));
+    }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,42 +257,97 @@ pub fn branches(workspace: &Path) -> Result<Vec<GitBranch>> {
 
 pub fn log(workspace: &Path, limit: usize) -> Result<GitLog> {
     let limit = limit.clamp(1, 2000);
-    let has_history = run(workspace, &["rev-parse", "--verify", "HEAD"]).is_ok()
-        || run(workspace, &["for-each-ref", "--count=1", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"])
+    let count = format!("--max-count={}", limit + 1);
+    let (log_result, remotes_result, unpushed) = std::thread::scope(|scope| {
+        let log_handle = scope.spawn(|| {
+            run(
+                workspace,
+                &[
+                    "log",
+                    "--all",
+                    "--topo-order",
+                    "--no-color",
+                    &count,
+                    "--pretty=format:%x1f%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s",
+                ],
+            )
+        });
+        let remotes_handle = scope.spawn(|| run(workspace, &["remote"]));
+        let unpushed_handle = scope.spawn(|| unpushed_hashes(workspace));
+        (
+            log_handle.join().expect("git log thread panicked"),
+            remotes_handle.join().expect("git remote thread panicked"),
+            unpushed_handle.join().expect("git unpushed thread panicked"),
+        )
+    });
+
+    let raw = match log_result {
+        Ok(raw) => raw,
+        Err(error) => {
+            let has_refs = run(
+                workspace,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "refs/heads",
+                    "refs/remotes",
+                    "refs/tags",
+                ],
+            )
             .map(|raw| !raw.is_empty())
             .unwrap_or(false);
-    if !has_history {
-        return Ok(GitLog { commits: Vec::new(), truncated: false, remotes: Vec::new() });
-    }
-    let count = format!("--max-count={}", limit + 1);
-    let raw = run(workspace, &[
-        "log", "--all", "--topo-order", "--no-color", &count,
-        "--pretty=format:%x1f%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s",
-    ])?;
+            if !has_refs {
+                return Ok(GitLog {
+                    commits: Vec::new(),
+                    truncated: false,
+                    remotes: Vec::new(),
+                });
+            }
+            return Err(error);
+        }
+    };
     let mut history = parse_log(&raw, limit);
-    history.remotes = run(workspace, &["remote"])
-        .map(|raw| String::from_utf8_lossy(&raw).lines().map(str::trim).filter(|remote| !remote.is_empty()).map(str::to_owned).collect())
+    history.remotes = remotes_result
+        .map(|raw| {
+            String::from_utf8_lossy(&raw)
+                .lines()
+                .map(str::trim)
+                .filter(|remote| !remote.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
-    let unpushed = unpushed_hashes(workspace);
-    for commit in &mut history.commits {
-        commit.unpushed = unpushed.contains(&commit.hash);
+    if !unpushed.is_empty() {
+        for commit in &mut history.commits {
+            commit.unpushed = unpushed.contains(&commit.hash);
+        }
     }
     Ok(history)
 }
 
 fn unpushed_hashes(workspace: &Path) -> HashSet<String> {
-    let comparison = run(workspace, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
-        .ok()
-        .map(|raw| String::from_utf8_lossy(&raw).trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            let branch = run(workspace, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
-            let candidate = format!("origin/{}", String::from_utf8_lossy(&branch).trim());
-            run(workspace, &["rev-parse", "--verify", "--quiet", &candidate]).ok().map(|_| candidate)
-        });
-    let Some(comparison) = comparison else { return HashSet::new(); };
-    run(workspace, &["rev-list", &format!("{comparison}..HEAD")])
-        .map(|raw| String::from_utf8_lossy(&raw).lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect())
+    if let Ok(raw) = run(workspace, &["rev-list", "@{upstream}..HEAD"]) {
+        return String::from_utf8_lossy(&raw)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    let Ok(branch) = run(workspace, &["symbolic-ref", "--short", "-q", "HEAD"]) else {
+        return HashSet::new();
+    };
+    let candidate = format!("origin/{}..HEAD", String::from_utf8_lossy(&branch).trim());
+    run(workspace, &["rev-list", &candidate])
+        .map(|raw| {
+            String::from_utf8_lossy(&raw)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -534,26 +707,58 @@ pub fn pull(workspace: &Path) -> Result<MergeOutcome> {
     }
 }
 
+fn read_head_blob_cached(workspace: &Path, ctx: &RepoContext, git_path: &str) -> Result<Option<String>> {
+    let fingerprint = head_fingerprint(ctx);
+    let cache_key = (workspace.to_path_buf(), git_path.to_string());
+    if let Some(ref fp) = fingerprint {
+        if let Ok(cache) = head_blob_cache().lock() {
+            if let Some(entry) = cache.get(&cache_key) {
+                if entry.fingerprint == *fp {
+                    return Ok(entry.content.clone());
+                }
+            }
+        }
+    }
+    let blob = match run(workspace, &["show", &format!("HEAD:{git_path}")]) {
+        Ok(raw) => {
+            if raw.len() > 2 * 1024 * 1024 {
+                bail!("Diff non disponibile per file superiori a 2 MB");
+            }
+            Some(String::from_utf8(raw).context("Il file Git è binario o non è UTF-8")?)
+        }
+        Err(_) => None,
+    };
+    if let Some(fp) = fingerprint {
+        if let Ok(mut cache) = head_blob_cache().lock() {
+            if cache.len() >= 32 && !cache.contains_key(&cache_key) {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key,
+                CachedHeadBlob {
+                    fingerprint: fp,
+                    content: blob.clone(),
+                },
+            );
+        }
+    }
+    Ok(blob)
+}
+
 pub fn file_diff(workspace: &Path, path: &str, content: Option<String>) -> Result<FileDiff> {
     let absolute = fs_util::resolve_workspace_path(workspace, path)?;
     let normalized = fs_util::normalize_relative(path);
-    let prefix = String::from_utf8(run(workspace, &["rev-parse", "--show-prefix"])?).context("percorso Git non UTF-8")?;
-    let git_path = format!("{}{normalized}", prefix.trim_end_matches(['\r', '\n']));
-    let head_exists = run(workspace, &["rev-parse", "--verify", "HEAD"]).is_ok();
-    let exists_in_head = if head_exists {
-        !run(workspace, &["ls-tree", "--full-tree", "-z", "HEAD", "--", &git_path])?.is_empty()
-    } else { false };
-    let original = if exists_in_head {
-        let raw = run(workspace, &["show", &format!("HEAD:{git_path}")])?;
-        if raw.len() > 2 * 1024 * 1024 { bail!("Diff non disponibile per file superiori a 2 MB"); }
-        String::from_utf8(raw).context("Il file Git è binario o non è UTF-8")?
-    } else { String::new() };
+    let ctx = repo_context(workspace)?;
+    let git_path = format!("{}{normalized}", ctx.prefix);
+    let head_blob = read_head_blob_cached(workspace, &ctx, &git_path)?;
+    let is_new = head_blob.is_none();
+    let original = head_blob.unwrap_or_default();
     let current = match content {
         Some(text) => text,
         None if !absolute.exists() => String::new(),
         None => fs_util::read_text(workspace, path)?,
     };
-    build_diff(&original, &current, !exists_in_head)
+    build_diff(&original, &current, is_new)
 }
 
 pub fn revert_file(workspace: &Path, path: &str) -> Result<()> {
@@ -816,6 +1021,7 @@ pub fn status(workspace: &Path) -> GitStatus {
     let raw = match run(workspace, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]) {
         Ok(raw) => raw,
         Err(_) => {
+            evict_repo_context(workspace);
             return GitStatus {
                 is_repo: false,
                 branch: String::new(),
@@ -829,17 +1035,15 @@ pub fn status(workspace: &Path) -> GitStatus {
         }
     };
     // One status command provides branch, upstream, divergence and changes.
-    // Resolve the workspace prefix and per-worktree operation markers together.
-    let context = run(workspace, &["rev-parse", "--show-prefix", "--git-path", "MERGE_HEAD", "--git-path", "CHERRY_PICK_HEAD"])
-        .unwrap_or_default();
-    let context = String::from_utf8_lossy(&context);
-    let mut lines = context.lines();
-    let prefix = lines.next().unwrap_or_default().trim_end_matches('\r');
-    let merge_path = lines.next().unwrap_or_default().trim_end_matches(['\r', '\n']);
-    let cherry_pick_path = lines.next().unwrap_or_default().trim_end_matches(['\r', '\n']);
+    // Workspace prefix and worktree marker paths are cached per workspace,
+    // reducing steady-state status refreshes to a single `git` process.
+    let ctx = repo_context(workspace).ok();
+    let prefix = ctx.as_ref().map(|c| c.prefix.as_str()).unwrap_or_default();
     let mut result = parse_status_v2_z(&raw, prefix);
-    result.merging = !merge_path.is_empty() && workspace.join(merge_path).is_file();
-    result.cherry_picking = !cherry_pick_path.is_empty() && workspace.join(cherry_pick_path).is_file();
+    if let Some(ctx) = ctx {
+        result.merging = ctx.merge_head.is_file();
+        result.cherry_picking = ctx.cherry_pick_head.is_file();
+    }
     result
 }
 
@@ -1792,5 +1996,31 @@ mod tests {
         let limited = log(&repo.0, 1).unwrap();
         assert!(limited.truncated);
         assert_eq!(limited.commits.len(), 1);
+    }
+
+    #[test]
+    fn head_diff_cache_updates_after_commit_and_branch_switch() {
+        let repo = Repository::new();
+        fs::write(repo.0.join("a.txt"), "v1\n").unwrap();
+        run(&repo.0, &["add", "."]).unwrap();
+        run(&repo.0, &["commit", "-m", "v1"]).unwrap();
+
+        let d1 = file_diff(&repo.0, "a.txt", Some("v1\nextra\n".into())).unwrap();
+        assert_eq!((d1.added, d1.removed), (1, 0));
+        // Repeated call hits HEAD blob cache with updated live buffer
+        let d2 = file_diff(&repo.0, "a.txt", Some("v1\nextra\nmore\n".into())).unwrap();
+        assert_eq!((d2.added, d2.removed), (2, 0));
+
+        // New commit invalidates HEAD fingerprint immediately
+        fs::write(repo.0.join("a.txt"), "v2\n").unwrap();
+        run(&repo.0, &["add", "."]).unwrap();
+        run(&repo.0, &["commit", "-m", "v2"]).unwrap();
+        let d3 = file_diff(&repo.0, "a.txt", Some("v2\n".into())).unwrap();
+        assert_eq!((d3.added, d3.removed), (0, 0));
+
+        // Branch switch also invalidates HEAD fingerprint
+        run(&repo.0, &["switch", "-c", "alt", "HEAD~1"]).unwrap();
+        let d4 = file_diff(&repo.0, "a.txt", Some("v2\n".into())).unwrap();
+        assert_eq!((d4.added, d4.removed), (1, 1));
     }
 }

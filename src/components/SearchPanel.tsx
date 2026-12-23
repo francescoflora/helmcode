@@ -217,6 +217,7 @@ export function SearchPanel({ workspace, active, tabs, activeTab, version, focus
           <SearchOption label="Distingui maiuscole/minuscole" active={options.caseSensitive} onClick={() => toggleOption("caseSensitive")}>Aa</SearchOption>
           <SearchOption label="Parola intera" active={options.wholeWord} onClick={() => toggleOption("wholeWord")}><span className="underline underline-offset-2">ab</span></SearchOption>
           <SearchOption label="Usa espressione regolare" active={options.useRegex} onClick={() => toggleOption("useRegex")}>.*</SearchOption>
+          {query && <button type="button" className="search-action" title="Pulisci ricerca" aria-label="Pulisci ricerca" onClick={() => { setQuery(""); setMessage(null); queryRef.current?.focus(); }}><XIcon className="h-3.5 w-3.5" /></button>}
         </div>
         {replaceOpen && <div className="flex min-w-0 items-center gap-1">
           <div className="search-field min-w-0 flex-1">
@@ -227,9 +228,6 @@ export function SearchPanel({ workspace, active, tabs, activeTab, version, focus
           <button type="button" className="search-action" disabled={!canReplace} aria-label="Sostituisci tutto" title={scope === "file" && activeTab ? `Sostituisci tutto in ${activeTab.name} (Ctrl+Invio)` : "Sostituisci tutto (Ctrl+Invio)"} onClick={() => void runReplace()}><ReplaceIcon all /></button>
         </div>}
         </div>
-        {query && <div className="col-start-2 flex items-center justify-end">
-          <button type="button" className="search-action" title="Pulisci ricerca" aria-label="Pulisci ricerca" onClick={() => { setQuery(""); setMessage(null); }}><XIcon className="h-3.5 w-3.5" /></button>
-        </div>}
       </div>
 
       {message && <div role="status" className="px-3 py-2 text-xs text-[var(--secondary)]">{message}</div>}

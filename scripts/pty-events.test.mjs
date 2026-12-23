@@ -11,8 +11,14 @@ new Function("require", "exports", compiled)((name) => {
   if (name === "@tauri-apps/api/event") return {};
   throw new Error(`Unexpected dependency: ${name}`);
 }, events);
-const { createSessionEventChannel } = events;
+const { createSessionEventChannel, decodePtyData } = events;
 const tick = () => new Promise(setImmediate);
+
+test("decodePtyData handles both compact base64 strings and legacy byte arrays", () => {
+  assert.deepEqual(Array.from(decodePtyData([0, 27, 128, 255])), [0, 27, 128, 255]);
+  assert.deepEqual(Array.from(decodePtyData("ABuA/w==")), [0, 27, 128, 255]);
+  assert.deepEqual(Array.from(decodePtyData("")), []);
+});
 
 test("100 PTY sessions share one native listener and only the addressed callback runs", async () => {
   let registrations = 0, removals = 0, dispatch;

@@ -51,6 +51,16 @@ export function createSessionEventChannel<T extends { id: string }>(
   };
 }
 
+export function decodePtyData(data: number[] | string): Uint8Array {
+  if (typeof data !== "string") return new Uint8Array(data);
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
 export const onSessionData = createSessionEventChannel<PtyDataPayload>((dispatch) =>
   listen<PtyDataPayload>("pty-data", (event) => dispatch(event.payload)));
 

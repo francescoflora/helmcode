@@ -92,7 +92,7 @@ function sourcePath(path: string, workspace: string, task?: WorkspaceTask): stri
 }
 
 /** Parse common TypeScript, Rust/Cargo, GCC/Clang, MSVC, ESLint and esbuild messages. */
-export function parseBuildDiagnostics(output: string, workspace: string, task?: WorkspaceTask): BuildDiagnostic[] {
+export function parseBuildDiagnostics(output: string, workspace: string, task?: WorkspaceTask, alreadyStripped = false): BuildDiagnostic[] {
   const diagnostics: BuildDiagnostic[] = [];
   const keys = new Set<string>();
   let pending: { severity: "error" | "warning"; message: string } | null = null;
@@ -110,7 +110,8 @@ export function parseBuildDiagnostics(output: string, workspace: string, task?: 
     pending = null;
   };
 
-  for (const raw of stripBuildAnsi(output).split("\n")) {
+  const cleaned = alreadyStripped ? output : stripBuildAnsi(output);
+  for (const raw of cleaned.split("\n")) {
     const text = raw.trim();
     // tsc / MSVC: src/file.ts(10,5): error TS2322: ...
     let match = text.match(/^(.+?)\((\d+)(?:,\s*(\d+))?\)\s*:\s*(?:fatal\s+)?(error|warning)\s*:?\s*(.*)$/i);

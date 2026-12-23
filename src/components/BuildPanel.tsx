@@ -54,14 +54,38 @@ export function BuildPanel({ workspace, version, diagnostics, onOpenAt, onDiagno
   const runIds = useRef(new Set<string>());
   const callbackRef = useRef(onDiagnosticsChange);
   callbackRef.current = onDiagnosticsChange;
+  const lastReportedRef = useRef<BuildDiagnostic[] | null>(null);
   const outputRef = useRef<HTMLPreElement | null>(null);
   const selected = runs.find((run) => run.id === selectedId) ?? null;
   const running = runs.some((run) => run.state === "running");
   const latest = runs[runs.length - 1];
-  const compileDiagnostics = useMemo(() => latest ? parseBuildDiagnostics(latest.output, workspace, latest.task) : [], [latest?.output, latest?.task, workspace]);
-  const historyDiagnostics = useMemo(() => selected === latest ? null : selected ? parseBuildDiagnostics(selected.output, workspace, selected.task) : [], [selected?.output, selected?.task, workspace, selected === latest]);
+  const latestCleanOutput = useMemo(() => latest ? stripBuildAnsi(latest.output) : "", [latest?.output]);
+  const [throttledOutput, setThrottledOutput] = useState("");
+  useEffect(() => {
+    if (!latest) {
+      setThrottledOutput("");
+      return;
+    }
+    if (latest.state !== "running") {
+      setThrottledOutput(latestCleanOutput);
+      return;
+    }
+    const timer = window.setTimeout(() => setThrottledOutput(latestCleanOutput), 350);
+    return () => window.clearTimeout(timer);
+  }, [latest?.id, latest?.state, latestCleanOutput]);
+  const compileDiagnostics = useMemo(
+    () => latest ? parseBuildDiagnostics(throttledOutput, workspace, latest.task, true) : [],
+    [throttledOutput, latest?.task, workspace],
+  );
+  const selectedOutput = useMemo(
+    () => selected === latest ? latestCleanOutput : stripBuildAnsi(selected?.output ?? ""),
+    [selected === latest, latestCleanOutput, selected?.output],
+  );
+  const historyDiagnostics = useMemo(
+    () => selected === latest ? null : selected ? parseBuildDiagnostics(selectedOutput, workspace, selected.task, true) : [],
+    [selectedOutput, selected?.task, workspace, selected === latest],
+  );
   const selectedDiagnostics = historyDiagnostics ?? compileDiagnostics;
-  const selectedOutput = useMemo(() => stripBuildAnsi(selected?.output ?? ""), [selected?.output]);
   const allProblems = useMemo(() => {
     const live: BuildDiagnostic[] = Object.entries(diagnostics).flatMap(([path, items]) => items.filter((item) => (item.severity ?? 1) <= 2).map((item) => ({
       path, line: item.range.start.line + 1, column: item.range.start.character + 1,
@@ -76,7 +100,12 @@ export function BuildPanel({ workspace, version, diagnostics, onOpenAt, onDiagno
     });
   }, [diagnostics, selectedDiagnostics]);
 
-  useEffect(() => { callbackRef.current?.(compileDiagnostics); }, [compileDiagnostics]);
+  useEffect(() => {
+    const previous = lastReportedRef.current;
+    if (previous && sameDiagnostics(previous, compileDiagnostics)) return;
+    lastReportedRef.current = compileDiagnostics;
+    callbackRef.current?.(compileDiagnostics);
+  }, [compileDiagnostics]);
 
   useEffect(() => {
     if (!workspace) return;
@@ -266,4 +295,16 @@ export function BuildPanel({ workspace, version, diagnostics, onOpenAt, onDiagno
 
 function runLabel(run: Run) {
   return run.state === "running" ? "In esecuzione" : run.state === "success" ? "Completato" : run.state === "cancelled" ? "Interrotto" : `Fallito${run.code == null ? "" : ` · ${run.code}`}`;
+}
+
+function sameDiagnostics(left: readonly BuildDiagnostic[], right: readonly BuildDiagnostic[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index];
+    const b = right[index];
+    if (a.path !== b.path || a.line !== b.line || a.column !== b.column || a.severity !== b.severity || a.message !== b.message) {
+      return false;
+    }
+  }
+  return true;
 }

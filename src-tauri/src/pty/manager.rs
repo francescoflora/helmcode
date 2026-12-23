@@ -1,14 +1,13 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
-use tauri::AppHandle;
+use anyhow::{bail, Result};
 
 use super::session::PtySession;
 
 #[derive(Default)]
 pub struct PtyManager {
-    sessions: HashMap<String, PtySession>,
+    sessions: HashMap<String, Arc<PtySession>>,
 }
 
 impl PtyManager {
@@ -16,51 +15,27 @@ impl PtyManager {
         Self::default()
     }
 
-    pub fn create(
-        &mut self,
-        app: &AppHandle,
-        id: &str,
-        workspace: &Path,
-        rows: u16,
-        cols: u16,
-        agent: Option<&str>,
-    ) -> Result<()> {
-        if self.sessions.contains_key(id) {
+    pub fn contains(&self, id: &str) -> bool {
+        self.sessions.contains_key(id)
+    }
+
+    pub fn insert(&mut self, id: String, session: Arc<PtySession>) -> Result<()> {
+        if self.sessions.contains_key(&id) {
             bail!("terminale gi\u{e0} esistente: {id}");
         }
-        let session = PtySession::start(app, id, workspace, rows, cols, agent)?;
-        self.sessions.insert(id.to_string(), session);
+        self.sessions.insert(id, session);
         Ok(())
     }
 
-    pub fn write(&mut self, id: &str, data: &str) -> Result<()> {
-        let session = self
-            .sessions
-            .get_mut(id)
-            .with_context(|| format!("terminale non trovato: {id}"))?;
-        session.write(data)
+    pub fn get(&self, id: &str) -> Option<Arc<PtySession>> {
+        self.sessions.get(id).cloned()
     }
 
-    pub fn resize(&mut self, id: &str, rows: u16, cols: u16) -> Result<()> {
-        let session = self
-            .sessions
-            .get_mut(id)
-            .with_context(|| format!("terminale non trovato: {id}"))?;
-        session.resize(rows, cols)
+    pub fn close(&mut self, id: &str) -> Option<Arc<PtySession>> {
+        self.sessions.remove(id)
     }
 
-    pub fn snapshot(&self, id: &str) -> Vec<u8> {
-        self.sessions
-            .get(id)
-            .map(PtySession::snapshot)
-            .unwrap_or_default()
-    }
-
-    pub fn close(&mut self, id: &str) -> bool {
-        self.sessions.remove(id).is_some()
-    }
-
-    pub fn close_all(&mut self) {
-        self.sessions.clear();
+    pub fn close_all(&mut self) -> Vec<Arc<PtySession>> {
+        self.sessions.drain().map(|(_, session)| session).collect()
     }
 }

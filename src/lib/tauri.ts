@@ -30,13 +30,32 @@ export function isTauri(): boolean {
 }
 
 const pendingSaves = new Map<string, Promise<void>>();
+const recentSaves = new Map<string, number>();
+const RECENT_SAVE_WINDOW_MS = 1200;
+
+function saveKey(workspace: string, path: string): string {
+  return `${workspace}\0${path}`.replace(/\\/g, "/").toLowerCase();
+}
+
+export function consumeRecentSelfSaves(workspace: string, paths: readonly string[]): boolean {
+  if (!paths.length || !recentSaves.size) return false;
+  const now = Date.now();
+  for (const [key, at] of recentSaves) {
+    if (now - at > RECENT_SAVE_WINDOW_MS) recentSaves.delete(key);
+  }
+  const keys = paths.map((path) => saveKey(workspace, path));
+  if (!keys.every((key) => recentSaves.has(key))) return false;
+  keys.forEach((key) => recentSaves.delete(key));
+  return true;
+}
 
 function saveFile(expectedWorkspace: string, path: string, content: string): Promise<void> {
   // Disk writes run off the UI thread; keep successive saves of each file ordered.
-  const key = `${expectedWorkspace}\0${path}`.replace(/\\/g, "/").toLowerCase();
+  const key = saveKey(expectedWorkspace, path);
   const previous = pendingSaves.get(key);
   const save = (previous ? previous.catch(() => undefined) : Promise.resolve())
-    .then(() => invoke<void>("save_file", { expectedWorkspace, path, content }));
+    .then(() => invoke<void>("save_file", { expectedWorkspace, path, content }))
+    .then(() => { recentSaves.set(key, Date.now()); });
   pendingSaves.set(key, save);
   const cleanup = () => { if (pendingSaves.get(key) === save) pendingSaves.delete(key); };
   void save.then(cleanup, cleanup);

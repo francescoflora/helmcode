@@ -515,7 +515,7 @@ struct LspClient {
     retired_paths: Mutex<HashSet<String>>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
-    initialization: Mutex<Option<Reply>>,
+    initialization: Mutex<Option<std::result::Result<Arc<Value>, String>>>,
     documents: Mutex<HashMap<String, Document>>,
     targets: Mutex<HashSet<PathBuf>>,
     virtual_targets: Mutex<HashSet<String>>,
@@ -600,7 +600,7 @@ impl LspClient {
             .lock()
             .map_err(|_| anyhow!("inizializzazione LSP bloccata"))?;
         if initialized.is_none() {
-            let result = (|| -> Result<Value> {
+            let result = (|| -> Result<Arc<Value>> {
                 let root_uri = Url::from_directory_path(&self.workspace).map_err(|_| anyhow!("workspace non convertibile in URI"))?.to_string();
                 let result = self.request("initialize", json!({
                     "processId": std::process::id(), "clientInfo":{"name":"helmcode","version":env!("CARGO_PKG_VERSION")},
@@ -623,7 +623,7 @@ impl LspClient {
                 if result.pointer("/capabilities/positionEncoding").and_then(Value::as_str).is_some_and(|encoding| encoding != "utf-16") { bail!("Il server richiede una codifica delle posizioni diversa da UTF-16"); }
                 self.notify("initialized", json!({}))?;
                 self.notify("workspace/didChangeConfiguration", json!({"settings":language.settings}))?;
-                Ok(result.get("capabilities").cloned().unwrap_or_else(|| json!({})))
+                Ok(Arc::new(result.get("capabilities").cloned().unwrap_or_else(|| json!({}))))
             })().map_err(|error| format!("{error:#}"));
             if result.is_err() {
                 self.stop();
@@ -638,14 +638,14 @@ impl LspClient {
             .map_err(|message| anyhow!(message.clone()))
     }
 
-    fn capabilities(&self) -> Result<Value> {
+    fn capabilities(&self) -> Result<Arc<Value>> {
         self.initialization
             .lock()
             .map_err(|_| anyhow!("inizializzazione LSP bloccata"))?
             .as_ref()
             .context("server non inizializzato")?
             .as_ref()
-            .cloned()
+            .map(Arc::clone)
             .map_err(|message| anyhow!(message.clone()))
     }
 
@@ -835,22 +835,31 @@ fn uri_path(uri: &str) -> Option<PathBuf> {
         .and_then(|path| dunce::canonicalize(&path).ok().or(Some(path)))
 }
 
-fn end_position(text: &str) -> Value {
-    let mut line = 0;
+fn advance_position(mut line: usize, mut character: usize, text: &str, prev_was_cr: bool) -> (usize, usize) {
     let mut tail = 0;
     let bytes = text.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'\r' {
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'\r' {
             line += 1;
+            character = 0;
             tail = index + 1;
-        } else if *byte == b'\n' {
-            if index == 0 || bytes[index - 1] != b'\r' {
+        } else if byte == b'\n' {
+            let preceded_by_cr = if index == 0 { prev_was_cr } else { bytes[index - 1] == b'\r' };
+            if !preceded_by_cr {
                 line += 1;
+                character = 0;
             }
             tail = index + 1;
         }
     }
-    json!({"line":line,"character":text[tail..].encode_utf16().count()})
+    character += text[tail..].encode_utf16().count();
+    (line, character)
+}
+
+#[cfg(test)]
+fn end_position(text: &str) -> Value {
+    let (line, character) = advance_position(0, 0, text, false);
+    json!({"line": line, "character": character})
 }
 
 /// Retain the unchanged prefix/suffix so a keystroke does not send the entire
@@ -890,8 +899,18 @@ fn incremental_change(before: &str, after: &str) -> Value {
         before_end += 1;
         after_end += 1;
     }
+    let (start_line, start_char) = advance_position(0, 0, &before[..start], false);
+    let (end_line, end_char) = advance_position(
+        start_line,
+        start_char,
+        &before[start..before_end],
+        before[..start].ends_with('\r'),
+    );
     json!({
-        "range": {"start": end_position(&before[..start]), "end": end_position(&before[..before_end])},
+        "range": {
+            "start": {"line": start_line, "character": start_char},
+            "end": {"line": end_line, "character": end_char}
+        },
         "text": &after[start..after_end]
     })
 }

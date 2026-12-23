@@ -180,7 +180,8 @@ export type TerminalTab = {
 
 export type PtyDataPayload = {
   id: string;
-  data: number[];
+  data: number[] | string;
+  encoding?: "base64";
 };
 
 export type PtyExitPayload = {

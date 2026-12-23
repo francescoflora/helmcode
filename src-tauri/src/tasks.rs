@@ -38,7 +38,7 @@ struct TaskEvent {
 
 /// Run only a task discovered in the current workspace; the frontend never supplies shell code.
 #[tauri::command]
-pub fn task_run(
+pub async fn task_run(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     task_id: String,
@@ -48,7 +48,18 @@ pub fn task_run(
         return Err("Identificativo esecuzione non valido".into());
     }
     let workspace = state.workspace_root();
-    let task = detect(&workspace)
+    tauri::async_runtime::spawn_blocking(move || start_task(app, &workspace, &task_id, run_id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn start_task(
+    app: tauri::AppHandle,
+    workspace: &Path,
+    task_id: &str,
+    run_id: String,
+) -> Result<(), String> {
+    let task = detect(workspace)
         .tasks
         .into_iter()
         .find(|task| task.id == task_id)
@@ -74,7 +85,7 @@ pub fn task_run(
         command.args(["-c", &task.command]);
         command
     };
-    command.current_dir(&workspace)
+    command.current_dir(workspace)
         .env("NO_COLOR", "1")
         .env_remove("FORCE_COLOR")
         .env("CARGO_TERM_COLOR", "never")

@@ -30,13 +30,13 @@ function readDroppedFiles(dataTransfer: DataTransfer): { files: File[]; hasDirec
   return { files, hasDirectory };
 }
 type Props = {
-  workspace: string; version: number; changes: ReadonlyMap<string, ChangeKind>; activePath: string | null; openRequest: number; visible: boolean;
+  workspace: string; version: number; changedPaths?: string[] | null; changes: ReadonlyMap<string, ChangeKind>; activePath: string | null; openRequest: number; visible: boolean;
   onOpen: (path: string) => void; createRequest: { id: number; kind: "file" | "folder" }; collapseRequest: number; onCreated: () => void;
   onMutate: (operations: FileOperation[]) => Promise<WorkspaceMutation | null>;
   revealRequest: { path: string; nonce: number } | null;
 };
 
-export function FileExplorer({ workspace, version, changes, activePath, openRequest, visible, onOpen, createRequest, collapseRequest, onCreated, onMutate, revealRequest }: Props) {
+export function FileExplorer({ workspace, version, changedPaths, changes, activePath, openRequest, visible, onOpen, createRequest, collapseRequest, onCreated, onMutate, revealRequest }: Props) {
   const [selected, setSelected] = useState<DirEntry | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [draft, setDraft] = useState<{ parent: string; kind: "file" | "folder" } | null>(null);
@@ -62,6 +62,7 @@ export function FileExplorer({ workspace, version, changes, activePath, openRequ
   const openingRequest = useRef(0);
   const autoRevealRequest = useRef(0);
   const visibleRef = useRef(visible);
+  const pendingReloadRef = useRef<{ full: boolean; paths: Set<string> } | null>(null);
   const anchorPath = useRef<string | null>(null);
   const dragging = useRef<{ workspace: string; entries: DirEntry[] } | null>(null);
   const dragHover = useRef<{ path: string; timer: number } | null>(null);
@@ -112,6 +113,7 @@ export function FileExplorer({ workspace, version, changes, activePath, openRequ
     let cancelled = false;
     ++reloadRequest.current;
     ++openingRequest.current;
+    pendingReloadRef.current = null;
     setLoading(true); setError(null); setRoot([]); setChildren({}); setExpanded(new Set());
     setSelected(null); setSelectedPaths(new Set()); setDraft(null); setRenaming(null); setBusy(false);
     busyRef.current = false; setMenu(null); setDropTarget(null); dragging.current = null; anchorPath.current = null;
@@ -147,11 +149,62 @@ export function FileExplorer({ workspace, version, changes, activePath, openRequ
     results.forEach((result) => { if (result) Object.defineProperty(nextChildren, result[0], { value: result[1], enumerable: true }); });
     setRoot(entries); setChildren(nextChildren);
   };
+  const reloadTargeted = async (paths: Iterable<string>, currentWorkspace = workspace) => {
+    const expandedDirs = expandedRef.current;
+    let refreshRoot = false;
+    const targets = new Set<string>();
+    for (const rawPath of paths) {
+      const parent = parentDirectory(rawPath);
+      if (parent === ".") refreshRoot = true;
+      else if (expandedDirs.has(parent)) targets.add(parent);
+      if (expandedDirs.has(rawPath)) targets.add(rawPath);
+    }
+    if (!refreshRoot && targets.size === 0) return;
+    const request = ++reloadRequest.current;
+    const rootPromise = refreshRoot ? api.listDirectory(".") : null;
+    const dirList = Array.from(targets);
+    const results = await Promise.all(dirList.map(async (path) => {
+      try { return [path, await api.listDirectory(path)] as const; } catch { return [path, null] as const; }
+    }));
+    const rootEntries = rootPromise ? await rootPromise : null;
+    if (workspaceRef.current !== currentWorkspace || request !== reloadRequest.current) return;
+    if (rootEntries) setRoot(rootEntries);
+    if (results.length) {
+      setChildren((current) => {
+        const next = { ...current };
+        for (const [dir, entries] of results) {
+          if (entries) Object.defineProperty(next, dir, { value: entries, enumerable: true, configurable: true, writable: true });
+          else delete next[dir];
+        }
+        return next;
+      });
+    }
+  };
   useEffect(() => {
     if (version === 0 || !workspace || busyRef.current) return;
     const currentWorkspace = workspace;
-    void reload(expandedRef.current, currentWorkspace).catch((reason: unknown) => { if (workspaceRef.current === currentWorkspace) setError(String(reason)); });
+    if (!visibleRef.current) {
+      // Defer directory listing while Explorer is hidden (e.g., AGENT mode or another sidebar view).
+      if (!pendingReloadRef.current) pendingReloadRef.current = { full: false, paths: new Set() };
+      if (!changedPaths) pendingReloadRef.current.full = true;
+      else changedPaths.forEach((path) => pendingReloadRef.current!.paths.add(path));
+      return;
+    }
+    const run = changedPaths?.length
+      ? reloadTargeted(changedPaths, currentWorkspace)
+      : reload(expandedRef.current, currentWorkspace);
+    void run.catch((reason: unknown) => { if (workspaceRef.current === currentWorkspace) setError(String(reason)); });
   }, [version]);
+  useEffect(() => {
+    if (!visible || !workspace || busyRef.current || !pendingReloadRef.current) return;
+    const pending = pendingReloadRef.current;
+    pendingReloadRef.current = null;
+    const currentWorkspace = workspace;
+    const run = pending.full || pending.paths.size === 0
+      ? reload(expandedRef.current, currentWorkspace)
+      : reloadTargeted(pending.paths, currentWorkspace);
+    void run.catch((reason: unknown) => { if (workspaceRef.current === currentWorkspace) setError(String(reason)); });
+  }, [visible, workspace]);
   useEffect(() => {
     if (!collapseRequest) return;
     ++autoRevealRequest.current;

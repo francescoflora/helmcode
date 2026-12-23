@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child as ProcessChild, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -12,18 +12,122 @@ use tauri::{AppHandle, Emitter};
 use super::buffer::RingBuffer;
 
 const AGENT_BUFFER_BYTES: usize = 64 * 1024;
+const PTY_BATCH_WINDOW: Duration = Duration::from_millis(8);
+const PTY_BATCH_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, serde::Serialize)]
 struct PtyData<'a> {
     id: &'a str,
-    data: &'a [u8],
+    data: &'a str,
+    encoding: &'static str,
+}
+
+const BASE64_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(BASE64_TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(BASE64_TABLE[(n & 63) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(BASE64_TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(BASE64_TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Adaptive output coalescing: flush immediately when idle (0 ms added echo latency),
+/// and coalesce rapid bursts within `batch_window` up to `max_batch` bytes.
+fn coalesce_chunks(
+    receiver: mpsc::Receiver<Vec<u8>>,
+    batch_window: Duration,
+    max_batch: usize,
+    mut emit: impl FnMut(&[u8]),
+) {
+    let mut batch = Vec::with_capacity(8192);
+    let mut last_emit: Option<Instant> = None;
+    let mut pending_overflow: Option<Vec<u8>> = None;
+
+    loop {
+        let first = match pending_overflow.take() {
+            Some(chunk) => chunk,
+            None => match receiver.recv() {
+                Ok(chunk) => chunk,
+                Err(_) => break,
+            },
+        };
+        batch.clear();
+        batch.extend_from_slice(&first);
+
+        let burst = last_emit.is_some_and(|when| when.elapsed() < batch_window);
+        if burst {
+            let deadline = last_emit.unwrap() + batch_window;
+            while batch.len() < max_batch {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match receiver.recv_timeout(remaining) {
+                    Ok(chunk) => {
+                        if !batch.is_empty() && batch.len() + chunk.len() > max_batch {
+                            pending_overflow = Some(chunk);
+                            break;
+                        }
+                        batch.extend_from_slice(&chunk);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        } else {
+            while batch.len() < max_batch {
+                match receiver.try_recv() {
+                    Ok(chunk) => {
+                        if !batch.is_empty() && batch.len() + chunk.len() > max_batch {
+                            pending_overflow = Some(chunk);
+                            break;
+                        }
+                        batch.extend_from_slice(&chunk);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            emit(&batch);
+            last_emit = Some(Instant::now());
+        }
+    }
 }
 
 pub struct PtySession {
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    _child: Box<dyn Child + Send + Sync>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    _child: Mutex<Box<dyn Child + Send + Sync>>,
     pub buffer: Arc<Mutex<RingBuffer>>,
 }
 
@@ -73,6 +177,21 @@ impl PtySession {
             let buffer = Arc::clone(&buffer);
             let session_id = id.to_string();
             let exit_id = id.to_string();
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
+            std::thread::spawn(move || {
+                coalesce_chunks(rx, PTY_BATCH_WINDOW, PTY_BATCH_MAX_BYTES, |bytes| {
+                    let encoded = encode_base64(bytes);
+                    let _ = app.emit(
+                        "pty-data",
+                        PtyData {
+                            id: &session_id,
+                            data: &encoded,
+                            encoding: "base64",
+                        },
+                    );
+                });
+                let _ = app.emit("pty-exit", serde_json::json!({ "id": exit_id }));
+            });
             std::thread::spawn(move || {
                 let mut chunk = [0u8; 8192];
                 loop {
@@ -83,35 +202,41 @@ impl PtySession {
                             if let Ok(mut guard) = buffer.lock() {
                                 guard.push(bytes);
                             }
-                            let _ = app.emit(
-                                "pty-data",
-                                PtyData { id: &session_id, data: bytes },
-                            );
+                            if tx.send(bytes.to_vec()).is_err() {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
-                let _ = app.emit("pty-exit", serde_json::json!({ "id": exit_id }));
             });
         }
 
         Ok(Self {
-            master: pair.master,
-            writer,
-            killer,
-            _child: child,
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            killer: Mutex::new(killer),
+            _child: Mutex::new(child),
             buffer,
         })
     }
 
-    pub fn write(&mut self, data: &str) -> Result<()> {
-        self.writer.write_all(data.as_bytes())?;
-        self.writer.flush()?;
+    pub fn write(&self, data: &str) -> Result<()> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("writer PTY non disponibile"))?;
+        writer.write_all(data.as_bytes())?;
+        writer.flush()?;
         Ok(())
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
-        self.master.resize(size(rows, cols))?;
+        let master = self
+            .master
+            .lock()
+            .map_err(|_| anyhow::anyhow!("master PTY non disponibile"))?;
+        master.resize(size(rows, cols))?;
         Ok(())
     }
 
@@ -125,7 +250,9 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        let _ = self.killer.kill();
+        if let Ok(mut killer) = self.killer.lock() {
+            let _ = killer.kill();
+        }
     }
 }
 
@@ -393,17 +520,50 @@ fn size(rows: u16, cols: u16) -> PtySize {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_command, run_command_blocking, strip_ansi, CapturedOutput, PtyData, COMMAND_STREAM_LIMIT};
+    use super::{
+        agent_command, coalesce_chunks, encode_base64, run_command_blocking, strip_ansi,
+        CapturedOutput, PtyData, COMMAND_STREAM_LIMIT,
+    };
     use std::path::Path;
-    use std::time::Duration;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn borrowed_output_retains_the_numeric_byte_array_wire_format() {
+    fn pty_output_uses_compact_base64_wire_format() {
         let bytes = [0, 27, 128, 255];
-        let payload = PtyData { id: "test\"id", data: &bytes };
+        let encoded = encode_base64(&bytes);
+        assert_eq!(encoded, "ABuA/w==");
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        let payload = PtyData { id: "test\"id", data: &encoded, encoding: "base64" };
         assert_eq!(serde_json::to_value(&payload).unwrap(), serde_json::json!({
-            "id": "test\"id", "data": [0, 27, 128, 255]
+            "id": "test\"id", "data": "ABuA/w==", "encoding": "base64"
         }));
+    }
+
+    #[test]
+    fn adaptive_coalescing_flushes_idle_immediately_and_batches_bursts() {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let producer = std::thread::spawn(move || {
+            let started = Instant::now();
+            tx.send(b"echo".to_vec()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            for _ in 0..20 {
+                tx.send(b"chunk-".to_vec()).unwrap();
+            }
+            started.elapsed()
+        });
+        let mut batches = Vec::new();
+        coalesce_chunks(rx, Duration::from_millis(20), 64 * 1024, |bytes| {
+            batches.push(bytes.to_vec());
+        });
+        let _ = producer.join().unwrap();
+        assert!(batches.len() <= 3, "expected burst coalescing, got {} batches", batches.len());
+        let combined: Vec<u8> = batches.into_iter().flatten().collect();
+        let expected = [b"echo".as_slice(), &b"chunk-".repeat(20)].concat();
+        assert_eq!(combined, expected);
     }
 
     #[test]

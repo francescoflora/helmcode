@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{bail, Context, Result};
 use regex::{Regex, RegexBuilder};
@@ -96,9 +98,26 @@ impl<'a> Matcher<'a> {
         })
     }
 
+    fn might_match_file(&self, text: &str) -> bool {
+        if self.regex.is_some() {
+            return true;
+        }
+        if self.options.case_sensitive {
+            return text.contains(self.literal.text);
+        }
+        if self.literal.text.is_ascii() && text.is_ascii() {
+            return SearchQuery::find_ascii_ignore_case(
+                text.as_bytes(),
+                self.literal.text.as_bytes(),
+            )
+            .is_some();
+        }
+        true
+    }
+
     fn hits(&self, text: &str, replacement: &str, limit: usize) -> Vec<Hit> {
         let mut hits = Vec::new();
-        if limit == 0 {
+        if limit == 0 || !self.might_match_file(text) {
             return hits;
         }
         let mut offset = 0;
@@ -153,13 +172,14 @@ impl<'a> Matcher<'a> {
                 }
             } else if line.is_ascii() && self.literal.text.is_ascii() {
                 let needle = self.literal.text.as_bytes();
-                let mut next_start = 0;
-                for (start, candidate) in line.as_bytes().windows(needle.len()).enumerate() {
-                    if start < next_start || !candidate.eq_ignore_ascii_case(needle) {
-                        continue;
-                    }
+                let bytes = line.as_bytes();
+                let mut cursor = 0;
+                while let Some(rel) =
+                    SearchQuery::find_ascii_ignore_case(&bytes[cursor..], needle)
+                {
+                    let start = cursor + rel;
                     let end = start + needle.len();
-                    next_start = end;
+                    cursor = end;
                     if let Some(hit) = make_hit(start, end, replacement.to_owned()) {
                         hits.push(hit);
                     }
@@ -233,13 +253,15 @@ fn preserve_case(source: &str, replacement: &str) -> String {
 }
 
 struct FilePaths {
-    stack: Vec<PathBuf>,
+    /// `(path, is_known_file)`: avoids redundant `symlink_metadata` syscalls
+    /// since `DirEntry::file_type()` already classifies files vs directories.
+    stack: Vec<(PathBuf, bool)>,
 }
 
 impl FilePaths {
     fn new(root: &Path) -> Self {
         Self {
-            stack: vec![root.to_path_buf()],
+            stack: vec![(root.to_path_buf(), false)],
         }
     }
 
@@ -264,7 +286,9 @@ impl FilePaths {
         if !probe.is_file() {
             bail!("Seleziona un file da modificare: {path}");
         }
-        Ok(Self { stack: vec![probe] })
+        Ok(Self {
+            stack: vec![(probe, true)],
+        })
     }
 }
 
@@ -272,18 +296,9 @@ impl Iterator for FilePaths {
     type Item = PathBuf;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(path) = self.stack.pop() {
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_file() {
+        while let Some((path, is_file)) = self.stack.pop() {
+            if is_file {
                 return Some(path);
-            }
-            if !metadata.is_dir() {
-                continue;
             }
             let Ok(entries) = std::fs::read_dir(path) else {
                 continue;
@@ -298,11 +313,13 @@ impl Iterator for FilePaths {
                 {
                     continue;
                 }
-                if kind.is_file() || kind.is_dir() {
-                    children.push(entry.path());
+                if kind.is_file() {
+                    children.push((entry.path(), true));
+                } else if kind.is_dir() {
+                    children.push((entry.path(), false));
                 }
             }
-            children.sort();
+            children.sort_by(|left, right| left.0.cmp(&right.0));
             self.stack.extend(children.into_iter().rev());
         }
         None
@@ -344,16 +361,71 @@ fn apply_hits(text: &str, hits: &[Hit]) -> String {
     content
 }
 
+const BINARY_SNIFF_BYTES: usize = 8192;
+
 fn read_text(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.contains(&0) {
+    let len = metadata.len() as usize;
+    if len == 0 {
+        return Some(String::new());
+    }
+    let mut sniff = [0u8; BINARY_SNIFF_BYTES];
+    let first_read = file.read(&mut sniff).ok()?;
+    if sniff[..first_read].contains(&0) {
         return None;
     }
+    let mut bytes = Vec::with_capacity(len.max(first_read));
+    bytes.extend_from_slice(&sniff[..first_read]);
+    if first_read < len {
+        file.read_to_end(&mut bytes).ok()?;
+        if bytes[first_read..].contains(&0) {
+            return None;
+        }
+    }
     String::from_utf8(bytes).ok()
+}
+
+fn search_single_file(
+    root: &Path,
+    absolute: &Path,
+    matcher: &Matcher<'_>,
+    documents: &HashMap<&str, &SearchDocument>,
+    replacement: Option<&str>,
+    limit: usize,
+) -> Vec<SearchMatch> {
+    let Ok(relative) = absolute.strip_prefix(root) else {
+        return Vec::new();
+    };
+    let path = relative.to_string_lossy().replace('\\', "/");
+    let owned_disk;
+    let text = if let Some(doc) = documents.get(path.as_str()) {
+        doc.text.as_str()
+    } else {
+        let Some(disk) = read_text(absolute) else {
+            return Vec::new();
+        };
+        owned_disk = disk;
+        owned_disk.as_str()
+    };
+    let mut matches = Vec::new();
+    for hit in matcher.hits(text, replacement.unwrap_or_default(), limit) {
+        let prefix = preview_before(&text[hit.line_start..hit.start]);
+        let suffix = preview_after(&text[hit.end..hit.line_end]);
+        matches.push(SearchMatch {
+            path: path.clone(),
+            line: hit.line,
+            column: hit.column,
+            prefix,
+            matched: text[hit.start..hit.end].to_owned(),
+            suffix,
+            replacement: replacement.map(|_| hit.replacement),
+        });
+    }
+    matches
 }
 
 pub fn search_with_options(
@@ -367,46 +439,102 @@ pub fn search_with_options(
 ) -> Result<Vec<SearchMatch>> {
     let matcher = Matcher::new(query, options)?;
     let root = dunce::canonicalize(root)?;
-    let paths = match scope {
-        Some(path) => FilePaths::scoped(&root, path)?,
-        None => FilePaths::new(&root),
-    };
     let documents: HashMap<_, _> = documents
         .iter()
         .map(|doc| (doc.path.as_str(), doc))
         .collect();
-    let mut results = Vec::new();
     let limit = limit.max(1);
-    for absolute in paths {
-        let path = absolute
-            .strip_prefix(&root)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let Some(disk) = read_text(&absolute) else {
-            continue;
-        };
-        let text = documents
-            .get(path.as_str())
-            .map_or(disk.as_str(), |doc| doc.text.as_str());
-        for hit in matcher.hits(
-            text,
-            replacement.unwrap_or_default(),
-            limit.saturating_sub(results.len()),
-        ) {
-            let prefix = preview_before(&text[hit.line_start..hit.start]);
-            let suffix = preview_after(&text[hit.end..hit.line_end]);
-            results.push(SearchMatch {
-                path: path.clone(),
-                line: hit.line,
-                column: hit.column,
-                prefix,
-                matched: text[hit.start..hit.end].to_owned(),
-                suffix,
-                replacement: replacement.map(|_| hit.replacement),
-            });
+
+    if let Some(path) = scope {
+        let mut results = Vec::new();
+        for absolute in FilePaths::scoped(&root, path)? {
+            let remaining = limit.saturating_sub(results.len());
+            if remaining == 0 {
+                break;
+            }
+            results.extend(search_single_file(
+                &root,
+                &absolute,
+                &matcher,
+                &documents,
+                replacement,
+                remaining,
+            ));
         }
-        if results.len() >= limit {
+        return Ok(results);
+    }
+
+    // Parallel wave scanning preserves deterministic path order and early-stops
+    // as soon as `limit` matches are collected, without extra crate dependencies.
+    let all_paths: Vec<PathBuf> = FilePaths::new(&root).collect();
+    let mut results = Vec::new();
+    if all_paths.len() < 32 {
+        for absolute in &all_paths {
+            let remaining = limit.saturating_sub(results.len());
+            if remaining == 0 {
+                break;
+            }
+            results.extend(search_single_file(
+                &root,
+                absolute,
+                &matcher,
+                &documents,
+                replacement,
+                remaining,
+            ));
+        }
+        return Ok(results);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|count| count.get().clamp(2, 8))
+        .unwrap_or(4);
+    const WAVE_SIZE: usize = 128;
+
+    for wave in all_paths.chunks(WAVE_SIZE) {
+        let remaining = limit.saturating_sub(results.len());
+        if remaining == 0 {
             break;
+        }
+        let next_index = AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Vec<SearchMatch>>> = (0..wave.len())
+            .map(|_| std::sync::Mutex::new(Vec::new()))
+            .collect();
+        std::thread::scope(|scope| {
+            let threads = worker_count.min(wave.len());
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let index = next_index.fetch_add(1, Ordering::Relaxed);
+                    if index >= wave.len() {
+                        break;
+                    }
+                    let found = search_single_file(
+                        &root,
+                        &wave[index],
+                        &matcher,
+                        &documents,
+                        replacement,
+                        remaining,
+                    );
+                    if !found.is_empty() {
+                        if let Ok(mut slot) = slots[index].lock() {
+                            *slot = found;
+                        }
+                    }
+                });
+            }
+        });
+        for slot in slots {
+            if let Ok(mut found) = slot.into_inner() {
+                let take = limit.saturating_sub(results.len());
+                if take == 0 {
+                    break;
+                }
+                if found.len() > take {
+                    found.truncate(take);
+                }
+                results.extend(found);
+            }
         }
     }
     Ok(results)
@@ -851,5 +979,52 @@ mod tests {
                 assert_eq!(apply_hits(text, &hits), expected);
             }
         }
+    }
+
+    #[test]
+    fn parallel_workspace_search_is_deterministic_and_skips_binaries() {
+        let root = std::env::temp_dir().join(format!("helmcode-parallel-search-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..80 {
+            let name = format!("f_{i:03}.txt");
+            let content = if i % 4 == 0 {
+                format!("line 1\nNeedle_{i:03} match\n")
+            } else {
+                format!("no match in file {i}\n")
+            };
+            fs::write(root.join(name), content).unwrap();
+        }
+        let mut binary = vec![b'a'; 16 * 1024];
+        binary[100] = 0;
+        binary.extend_from_slice(b"needle_bin");
+        fs::write(root.join("f_001.bin"), binary).unwrap();
+
+        let matches = search_with_options(
+            &root,
+            "NEEDLE_",
+            &SearchOptions::default(),
+            &[],
+            None,
+            10,
+            None,
+        )
+        .unwrap();
+        let paths: Vec<_> = matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "f_000.txt",
+                "f_004.txt",
+                "f_008.txt",
+                "f_012.txt",
+                "f_016.txt",
+                "f_020.txt",
+                "f_024.txt",
+                "f_028.txt",
+                "f_032.txt",
+                "f_036.txt",
+            ]
+        );
+        fs::remove_dir_all(root).ok();
     }
 }

@@ -131,6 +131,11 @@ pub fn import_file(workspace: &Path, parent: &str, name: &str, bytes: &[u8]) -> 
 
 pub fn list_entries(workspace: &Path, directory: &str) -> Result<Vec<DirEntry>> {
     let absolute = resolve_workspace_path(workspace, directory)?;
+    let normalized = if directory == "." || directory.is_empty() {
+        None
+    } else {
+        Some(normalize_relative(directory))
+    };
     let mut entries = Vec::new();
     for item in std::fs::read_dir(&absolute)
         .with_context(|| format!("cartella non leggibile: {directory}"))?
@@ -143,21 +148,20 @@ pub fn list_entries(workspace: &Path, directory: &str) -> Result<Vec<DirEntry>> 
             Ok(value) => value,
             Err(_) => continue,
         };
+        let is_dir = file_type.is_dir();
         let name = item.file_name().to_string_lossy().to_string();
-        if file_type.is_dir() && is_skipped_dir(&name) {
+        if is_dir && is_skipped_dir(&name) {
             continue;
         }
-        let metadata = item.metadata().ok();
-        let relative = if directory == "." || directory.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{}", normalize_relative(directory), name)
+        let relative = match normalized.as_deref() {
+            None => name.clone(),
+            Some(prefix) => format!("{prefix}/{name}"),
         };
         entries.push(DirEntry {
             name,
             path: relative,
-            is_dir: file_type.is_dir(),
-            size: metadata.map(|value| value.len()).unwrap_or(0),
+            is_dir,
+            size: 0,
         });
     }
     entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
