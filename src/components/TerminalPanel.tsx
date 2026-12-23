@@ -5,10 +5,10 @@ import { ArrowUpIcon, PencilIcon, PlusIcon, RefreshIcon, TerminalIcon, TrashIcon
 
 const TerminalSession = lazy(() => import("./TerminalSession").then((module) => ({ default: module.TerminalSession })));
 
-type Props = { open: boolean; active: boolean; createRequest: number; focusRequest: number; onHide: () => void };
+type Props = { open: boolean; active: boolean; createRequest: number; focusRequest: number; onHide: () => void; onNotify?: (message: string) => void };
 type Sessions = { items: TerminalTab[]; selected: string | null };
 
-export function TerminalPanel({ open, active, createRequest, focusRequest, onHide }: Props) {
+export function TerminalPanel({ open, active, createRequest, focusRequest, onHide, onNotify }: Props) {
   const [sessions, setSessions] = useState<Sessions>({ items: [], selected: null });
   const [height, setHeight] = useState(() => Math.min(600, Math.max(160, readStored<number>("helmcode.terminals.height", 280))));
   const [maximized, setMaximized] = useState(false);
@@ -121,7 +121,7 @@ export function TerminalPanel({ open, active, createRequest, focusRequest, onHid
         {sessions.items.length === 0 && <div className="terminal-empty"><TerminalIcon className="h-7 w-7" /><p>Nessun terminale aperto</p><button type="button" className="ghost-button" onClick={create}><PlusIcon className="h-4 w-4" />Nuovo terminale</button></div>}
         {sessions.items.map((item) => (
           <div key={item.id} className="terminal-pane" role="tabpanel" data-session-id={item.id} id={`terminal-${item.id}`} aria-labelledby={`terminal-tab-${item.id}`} hidden={sessions.selected !== item.id}>
-            <Suspense fallback={<div className="panel-empty">Apertura terminale…</div>}><TerminalSession tab={item} active={active && open && sessions.selected === item.id} onExit={exited} /></Suspense>
+            <Suspense fallback={<div className="panel-empty">Apertura terminale…</div>}><TerminalSession tab={item} active={active && open && sessions.selected === item.id} onExit={exited} onNotify={onNotify} /></Suspense>
             {item.exited && <div className="terminal-exit-notice"><span>Sessione terminata</span><button type="button" className="ghost-button" onClick={restart}><RefreshIcon className="h-4 w-4" />Riavvia</button></div>}
           </div>
         ))}

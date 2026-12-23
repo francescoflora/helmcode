@@ -1291,11 +1291,11 @@ export default function App() {
                   </section>}
                   {historyVisible && <GitHistory key={workspace} workspace={workspace} version={gitVersion} refreshToken={gitHistoryVersion} busy={gitSpinning} onBusyChange={handleGitHistoryBusy} onRefreshStart={startGitSpin} onCherryPick={cherryPickCommit} onNotify={notify} />}
                 </div>
-                <TerminalPanel key={workspace} open={terminalOpen} active={mode === "ide" && !showProjects} createRequest={newTerminalRequest} focusRequest={terminalFocusRequest} onHide={hideTerminals} />
+                <TerminalPanel key={workspace} open={terminalOpen} active={mode === "ide" && !showProjects} createRequest={newTerminalRequest} focusRequest={terminalFocusRequest} onHide={hideTerminals} onNotify={notify} />
               </main>
             </div>
             <main className="ai-workspace" style={{ display: mode === "ai" ? "flex" : "none" }} aria-label="AGENT · Assistente di programmazione">
-              {session ? <Suspense fallback={<AgentLoading agent={agentLabel(prefs.agent)} />}><TerminalSession key={session.id} tab={session} active={mode === "ai" && !showProjects} onExit={handleAgentExit} /></Suspense> : <AgentLoading agent={agentLabel(prefs.agent)} />}
+              {session ? <Suspense fallback={<AgentLoading agent={agentLabel(prefs.agent)} />}><TerminalSession key={session.id} tab={session} active={mode === "ai" && !showProjects} onExit={handleAgentExit} onNotify={notify} /></Suspense> : <AgentLoading agent={agentLabel(prefs.agent)} />}
               {session?.exited && <div className="ai-restart"><span>La sessione AGENT è terminata.</span><button type="button" className="ghost-button flex items-center gap-2 rounded-md px-3 py-1.5" onClick={() => setSession({ id: crypto.randomUUID(), title: agentLabel(prefs.agent), kind: "agent", agent: prefs.agent })}><RefreshIcon className="h-4 w-4" />Riavvia AGENT</button></div>}
             </main>
           </div>

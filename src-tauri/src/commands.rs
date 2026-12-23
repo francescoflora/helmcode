@@ -51,6 +51,195 @@ pub fn reveal_in_explorer(app: AppHandle, path: String) -> CommandResult<()> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalLinkTarget {
+    Url(String),
+    Path(PathBuf),
+}
+
+const BLOCKED_LINK_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "msi", "msp", "scr", "pif", "hta", "vbs", "vbe", "wsf", "wsh",
+    "msc", "cpl", "reg", "jse",
+];
+
+fn has_url_scheme(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    scheme.len() >= 2
+        && first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn normalize_file_url(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let lower = replaced.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("file://") {
+        let original_rest = &replaced[7..];
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("file:///{original_rest}");
+        }
+    }
+    replaced
+}
+
+fn strip_numeric_location(value: &str) -> Option<&str> {
+    if let Some(base) = value.strip_suffix(')') {
+        if let Some((prefix, inner)) = base.rsplit_once('(') {
+            if !prefix.is_empty()
+                && !inner.is_empty()
+                && inner.split(',').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                && inner.split(',').count() <= 2
+            {
+                return Some(prefix);
+            }
+        }
+    }
+    let mut current = value;
+    let mut stripped = false;
+    for _ in 0..2 {
+        let Some((prefix, suffix)) = current.rsplit_once(':') else {
+            break;
+        };
+        if prefix.len() <= 1 || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        current = prefix;
+        stripped = true;
+    }
+    if stripped { Some(current) } else { None }
+}
+
+fn expand_home_path(candidate: &str, home: Option<&std::path::Path>) -> PathBuf {
+    if let Some(rest) = candidate.strip_prefix("~/").or_else(|| candidate.strip_prefix("~\\")) {
+        if let Some(home) = home {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(candidate)
+}
+
+fn resolve_local_link_path(
+    workspace: &std::path::Path,
+    home: Option<&std::path::Path>,
+    raw: &str,
+) -> CommandResult<PathBuf> {
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err("Percorso di rete non consentito".to_string());
+    }
+    let mut candidates = vec![raw];
+    if let Some((before_hash, _)) = raw.split_once('#') {
+        if !before_hash.is_empty() {
+            candidates.push(before_hash);
+            if let Some(without_loc) = strip_numeric_location(before_hash) {
+                candidates.push(without_loc);
+            }
+        }
+    }
+    if let Some(without_loc) = strip_numeric_location(raw) {
+        candidates.push(without_loc);
+    }
+
+    for candidate in candidates {
+        let expanded = expand_home_path(candidate, home);
+        let full = if expanded.is_absolute() {
+            expanded
+        } else {
+            workspace.join(expanded)
+        };
+        if let Ok(canonical) = dunce::canonicalize(&full) {
+            if !canonical.is_dir() {
+                if let Some(ext) = canonical.extension().and_then(|value| value.to_str()) {
+                    let lower = ext.to_ascii_lowercase();
+                    if BLOCKED_LINK_EXTENSIONS.contains(&lower.as_str()) {
+                        return Err(format!("Apertura diretta non consentita per file .{lower}"));
+                    }
+                }
+            }
+            return Ok(canonical);
+        }
+    }
+
+    Err(format!("File non trovato: {raw}"))
+}
+
+fn resolve_terminal_link(
+    workspace: &std::path::Path,
+    home: Option<&std::path::Path>,
+    raw: &str,
+) -> CommandResult<TerminalLinkTarget> {
+    let mut value = raw.trim();
+    if let Some(inner) = value.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        value = inner.trim();
+    }
+    if let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+    {
+        value = inner.trim();
+    }
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err("Collegamento non valido".to_string());
+    }
+
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = url::Url::parse(value).map_err(|_| "URL non valido".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("URL non valido".to_string());
+        }
+        return Ok(TerminalLinkTarget::Url(parsed.to_string()));
+    }
+
+    if lower.starts_with("file:") {
+        let normalized = normalize_file_url(value);
+        let mut parsed =
+            url::Url::parse(&normalized).map_err(|_| "Collegamento file non valido".to_string())?;
+        parsed.set_fragment(None);
+        parsed.set_query(None);
+        let path = parsed
+            .to_file_path()
+            .map_err(|_| "Percorso file non valido".to_string())?;
+        let canonical = resolve_local_link_path(workspace, home, &path.to_string_lossy())?;
+        return Ok(TerminalLinkTarget::Path(canonical));
+    }
+
+    if has_url_scheme(value) {
+        return Err("Tipo di collegamento non supportato".to_string());
+    }
+
+    let canonical = resolve_local_link_path(workspace, home, value)?;
+    Ok(TerminalLinkTarget::Path(canonical))
+}
+
+#[tauri::command]
+pub async fn open_terminal_link(app: AppHandle, target: String) -> CommandResult<()> {
+    let workspace = app.state::<AppState>().workspace_root();
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved = resolve_terminal_link(&workspace, home.as_deref(), &target)?;
+        let opener = tauri_plugin_opener::OpenerExt::opener(&app);
+        match resolved {
+            TerminalLinkTarget::Url(url) => opener
+                .open_url(url, None::<String>)
+                .map_err(|error| error.to_string()),
+            TerminalLinkTarget::Path(path) => opener
+                .open_path(path.display().to_string(), None::<String>)
+                .map_err(|error| error.to_string()),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub async fn create_workspace(
     app: AppHandle,
@@ -586,7 +775,16 @@ fn apply_workspace(app: &AppHandle, workspace: PathBuf) -> CommandResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_project_name;
+    use super::{resolve_terminal_link, validate_project_name, TerminalLinkTarget};
+    use std::fs;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn temp_workspace() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("helmcode-links-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dunce::canonicalize(dir).unwrap()
+    }
 
     #[test]
     fn accepts_plain_project_names() {
@@ -599,5 +797,87 @@ mod tests {
         for name in ["", "  ", ".", "..", "a/b", "a\\b", "CON:", "a?", "bad."] {
             assert!(validate_project_name(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn resolves_http_and_https_terminal_links() {
+        let workspace = temp_workspace();
+        assert_eq!(
+            resolve_terminal_link(&workspace, None, "https://example.com/docs?a=1#top").unwrap(),
+            TerminalLinkTarget::Url("https://example.com/docs?a=1#top".to_string())
+        );
+        assert_eq!(
+            resolve_terminal_link(&workspace, None, "http://localhost:1420/").unwrap(),
+            TerminalLinkTarget::Url("http://localhost:1420/".to_string())
+        );
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn resolves_file_urls_with_fragments_spaces_and_line_numbers() {
+        let workspace = temp_workspace();
+        let nested = workspace.join("My Notes");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("plan.md");
+        fs::write(&file, "# Plan\n").unwrap();
+        let canonical = dunce::canonicalize(&file).unwrap();
+
+        let file_url = url::Url::from_file_path(&canonical).unwrap().to_string();
+        assert_eq!(
+            resolve_terminal_link(&workspace, None, &format!("{file_url}#L10-L20")).unwrap(),
+            TerminalLinkTarget::Path(canonical.clone())
+        );
+        assert_eq!(
+            resolve_terminal_link(&workspace, None, &format!("{file_url}:12:4")).unwrap(),
+            TerminalLinkTarget::Path(canonical.clone())
+        );
+        assert_eq!(
+            resolve_terminal_link(&workspace, None, &canonical.display().to_string()).unwrap(),
+            TerminalLinkTarget::Path(canonical.clone())
+        );
+        assert_eq!(
+            resolve_terminal_link(&workspace, None, "My Notes/plan.md#L5").unwrap(),
+            TerminalLinkTarget::Path(canonical.clone())
+        );
+        assert_eq!(
+            resolve_terminal_link(&workspace, None, "My Notes/plan.md(5,2)").unwrap(),
+            TerminalLinkTarget::Path(canonical.clone())
+        );
+
+        #[cfg(windows)]
+        {
+            let two_slash = format!("file://{}", canonical.display().to_string().replace('\\', "/"));
+            assert_eq!(
+                resolve_terminal_link(&workspace, None, &two_slash).unwrap(),
+                TerminalLinkTarget::Path(canonical.clone())
+            );
+        }
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn expands_home_relative_links_and_blocks_unsafe_targets() {
+        let workspace = temp_workspace();
+        let home = temp_workspace();
+        let artifact = home.join("notes.md");
+        fs::write(&artifact, "hello").unwrap();
+        let canonical = dunce::canonicalize(&artifact).unwrap();
+
+        assert_eq!(
+            resolve_terminal_link(&workspace, Some(&home), "~/notes.md").unwrap(),
+            TerminalLinkTarget::Path(canonical)
+        );
+
+        let batch = workspace.join("run.bat");
+        fs::write(&batch, "@echo off\n").unwrap();
+        assert!(resolve_terminal_link(&workspace, Some(&home), "run.bat").is_err());
+        assert!(resolve_terminal_link(&workspace, Some(&home), "javascript:alert(1)").is_err());
+        assert!(resolve_terminal_link(&workspace, Some(&home), "data:text/html,hi").is_err());
+        assert!(resolve_terminal_link(&workspace, Some(&home), "\\\\server\\share\\a.md").is_err());
+        assert!(resolve_terminal_link(&workspace, Some(&home), "does-not-exist.md").is_err());
+
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(home);
     }
 }

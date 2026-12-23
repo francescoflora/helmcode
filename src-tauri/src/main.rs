@@ -46,6 +46,7 @@ fn main() {
             commands::pick_folder,
             commands::open_workspace,
             commands::reveal_in_explorer,
+            commands::open_terminal_link,
             commands::create_workspace,
             commands::open_new_window,
             commands::startup_empty_requested,

@@ -13,3 +13,11 @@ export async function revealInExplorer(absolutePath: string): Promise<void> {
   if (!isTauri()) return;
   await api.revealInExplorer(absolutePath);
 }
+
+export async function openTerminalLink(target: string): Promise<void> {
+  if (!isTauri()) {
+    if (/^https?:\/\//i.test(target)) window.open(target, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await api.openTerminalLink(target);
+}

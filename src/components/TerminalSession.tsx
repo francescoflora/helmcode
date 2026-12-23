@@ -4,8 +4,10 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import { memo, useEffect, useRef, useState } from "react";
 
-import { api } from "../lib/tauri";
+import { openTerminalLink } from "../lib/opener";
 import { onSessionData, onSessionExit } from "../lib/ptyEvents";
+import { api } from "../lib/tauri";
+import { createTerminalLinkHandler, createTerminalLinkProvider } from "../lib/terminalLinks";
 import { createTerminalTransport } from "../lib/terminalTransport";
 import { currentTerminalTheme, terminalFont } from "../terminalTheme";
 import type { TerminalTab } from "../types";
@@ -15,20 +17,52 @@ type Props = {
   tab: TerminalTab;
   active: boolean;
   onExit: (id: string) => void;
+  onNotify?: (message: string) => void;
 };
 
-export const TerminalSession = memo(function TerminalSession({ tab, active, onExit }: Props) {
+export const TerminalSession = memo(function TerminalSession({ tab, active, onExit, onNotify }: Props) {
   const [loading, setLoading] = useState(tab.kind === "agent");
   const hostRef = useRef<HTMLDivElement | null>(null);
   const applySizeRef = useRef<((focus: boolean) => boolean) | null>(null);
   const onExitRef = useRef(onExit);
+  const onNotifyRef = useRef(onNotify);
   const activeRef = useRef(active);
   activeRef.current = active;
   onExitRef.current = onExit;
+  onNotifyRef.current = onNotify;
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+
+    let tooltip: HTMLDivElement | null = null;
+    let tooltipTarget: HTMLSpanElement | null = null;
+    const hideLinkTooltip = () => {
+      if (tooltip) tooltip.hidden = true;
+    };
+    const showLinkTooltip = (event: MouseEvent, target: string) => {
+      const container = term.element;
+      if (!container || !tooltip || !tooltipTarget) return;
+      tooltipTarget.textContent = target;
+      tooltip.hidden = false;
+      const bounds = container.getBoundingClientRect();
+      const tipBounds = tooltip.getBoundingClientRect();
+      const margin = 8;
+      const maxLeft = Math.max(margin, bounds.width - tipBounds.width - margin);
+      const left = Math.min(Math.max(margin, event.clientX - bounds.left), maxLeft);
+      const aboveTop = event.clientY - bounds.top - tipBounds.height - 12;
+      const belowTop = event.clientY - bounds.top + 18;
+      const maxTop = Math.max(margin, bounds.height - tipBounds.height - margin);
+      const top = aboveTop >= margin ? aboveTop : Math.min(belowTop, maxTop);
+      tooltip.style.left = `${Math.round(left)}px`;
+      tooltip.style.top = `${Math.round(top)}px`;
+    };
+    const activateLink = (target: string) => {
+      hideLinkTooltip();
+      void openTerminalLink(target).catch((error: unknown) => {
+        onNotifyRef.current?.(String(error));
+      });
+    };
 
     const term = new Terminal({
       theme: currentTerminalTheme(),
@@ -43,6 +77,18 @@ export const TerminalSession = memo(function TerminalSession({ tab, active, onEx
       allowProposedApi: true,
       convertEol: false,
     });
+    term.options.linkHandler = createTerminalLinkHandler(term, {
+      onActivate: activateLink,
+      onHover: showLinkTooltip,
+      onLeave: hideLinkTooltip,
+    });
+    const linkProviderSubscription = term.registerLinkProvider(
+      createTerminalLinkProvider(term, {
+        onActivate: activateLink,
+        onHover: showLinkTooltip,
+        onLeave: hideLinkTooltip,
+      }),
+    );
     const fit = new FitAddon();
     term.loadAddon(fit);
 
@@ -55,8 +101,31 @@ export const TerminalSession = memo(function TerminalSession({ tab, active, onEx
     }
 
     term.open(host);
+    if (term.element) {
+      tooltip = document.createElement("div");
+      tooltip.className = "xterm-hover terminal-link-tooltip";
+      tooltip.hidden = true;
+      tooltipTarget = document.createElement("span");
+      tooltipTarget.className = "terminal-link-tooltip-target";
+      const hint = document.createElement("span");
+      hint.className = "terminal-link-tooltip-hint";
+      hint.textContent = "Ctrl + click per aprire";
+      tooltip.append(tooltipTarget, hint);
+      term.element.appendChild(tooltip);
+    }
+    const scrollSubscription = term.onScroll(hideLinkTooltip);
+    host.addEventListener("mousedown", hideLinkTooltip);
+    host.addEventListener("mouseleave", hideLinkTooltip);
+    window.addEventListener("blur", hideLinkTooltip);
+    // Right click belongs to the running program (opencode and other TUIs draw
+    // their own context menu); never let the WebView show its host menu here.
+    const suppressContextMenu = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    host.addEventListener("contextmenu", suppressContextMenu, true);
     // xterm turns Ctrl+V into ^V and cancels the browser event; let the native
-    // paste reach its hidden textarea instead, exactly like the right-click paste.
+    // paste reach its hidden textarea instead.
     term.attachCustomKeyEventHandler((event) => {
       if (event.type === "keydown" && event.ctrlKey && !event.altKey && !event.metaKey && event.code === "KeyV") return false;
       return true;
@@ -256,11 +325,20 @@ export const TerminalSession = memo(function TerminalSession({ tab, active, onEx
     return () => {
       disposed = true;
       window.removeEventListener("helmcode-theme-changed", updateTheme);
+      window.removeEventListener("blur", hideLinkTooltip);
+      host.removeEventListener("mousedown", hideLinkTooltip);
+      host.removeEventListener("mouseleave", hideLinkTooltip);
+      host.removeEventListener("contextmenu", suppressContextMenu, true);
+      tooltip?.remove();
+      tooltip = null;
+      tooltipTarget = null;
       transport.dispose();
       timers.forEach((timer) => window.clearTimeout(timer));
       releaseEvents();
       dataSubscription.dispose();
       readySubscription.dispose();
+      scrollSubscription.dispose();
+      linkProviderSubscription.dispose();
       observer.disconnect();
       if (resizeFrame) cancelAnimationFrame(resizeFrame);
       dprMedia?.removeEventListener("change", handleDprChange);

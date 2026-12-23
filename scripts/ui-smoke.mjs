@@ -570,6 +570,19 @@ try {
   assert.equal(await evaluate(`document.querySelectorAll('.ai-workspace aside').length`), 0);
   assert.equal(await evaluate(`document.querySelectorAll('[title="Ridimensiona terminale"]').length`), 0);
   assert.equal(await evaluate(`(() => { const el = document.querySelector('.terminal-session .xterm-helper-textarea'); const down = new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true, bubbles: true, cancelable: true }); el.dispatchEvent(down); el.dispatchEvent(new KeyboardEvent('keyup', { key: 'v', code: 'KeyV', ctrlKey: true, bubbles: true, cancelable: true })); return down.defaultPrevented; })()`), false, 'Ctrl+V is left to the native paste handler');
+  assert.equal(await evaluate(`(() => {
+    const target = document.querySelector('.terminal-session .xterm-screen');
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 });
+    const dispatched = target.dispatchEvent(event);
+    return event.defaultPrevented && !dispatched;
+  })()`), true, 'Terminal right click does not open the host menu');
+  await evaluate(`window.__qaEmit('pty-data', { id: window.__qaCalls.find(c => c.command === 'pty_create').args.id, data: Array.from(new TextEncoder().encode('\\x1b[?1000h\\x1b[?1006h')) })`);
+  await until(`document.querySelector('.terminal-session .xterm')?.classList.contains('enable-mouse-events')`, 'Terminal forwards mouse reporting to the program');
+  const writesBeforeRightClick = await evaluate(`window.__qaCalls.filter(call => call.command === 'pty_write').length`);
+  const rightClickPoint = await evaluate(`(() => { const rect = document.querySelector('.terminal-session .xterm-screen').getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'right', buttons: 2, clickCount: 1, ...rightClickPoint });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'right', buttons: 0, clickCount: 1, ...rightClickPoint });
+  await until(`window.__qaCalls.filter(call => call.command === 'pty_write').slice(${writesBeforeRightClick}).some(call => call.args.data.includes('[<2;'))`, 'Right mouse button reaches the running program');
   await screenshot('agent.png');
   await clickText('HELM');
   await clickText('AGENT');
